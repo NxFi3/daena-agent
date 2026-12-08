@@ -20,6 +20,9 @@ from src.utils.logger import get_logger
 class ToolManager:
     """Own tool discovery, normalization, policy checks and execution."""
 
+    # tool_search activates only matches scoring at least this share of the best one.
+    MIN_RELATIVE_SEARCH_SCORE = 0.7
+
     def __init__(
         self,
         config: dict[str, Any] | None = None,
@@ -346,7 +349,9 @@ class ToolManager:
             "codebase": {"explore", "grep", "glob", "list"},
             "repository": {"explore", "grep", "glob", "list"},
             "computer": {"desktop", "gui", "screen", "click", "type"},
-            "browser": {"computer", "web"},
+            # A browser is not the desktop: expanding it to "computer" also loaded
+            # computer_use (~2.5k tokens of schema) for every web task.
+            "browser": {"web"},
             "context": {"history", "memory", "previous", "earlier"},
             "previous": {"context", "history", "memory"},
             "earlier": {"context", "history", "memory"},
@@ -401,6 +406,17 @@ class ToolManager:
             )
         )
         selected = scored[:limit]
+        if selected:
+            # Every activated schema costs context on every later request. A tool
+            # scoring far below the best match is usually a lexical accident (its
+            # own description says "use the browser instead"), so leave it out;
+            # the model can search again. A tool named in the query always stays.
+            best = max(score for score, _ in selected)
+            selected = [
+                item
+                for item in selected
+                if explicit_name(item[1]) or item[0] >= self.MIN_RELATIVE_SEARCH_SCORE * best
+            ]
 
         matched_names = [
             str((definition.get("function") or {}).get("name", "")).strip().lower()

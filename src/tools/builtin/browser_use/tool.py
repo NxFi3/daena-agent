@@ -179,6 +179,13 @@ class BrowserUseTool(Tool):
                 )
                 if isinstance(exc, BrowserError):
                     data.update(exc.details)
+                if code == "timeout" and session.context is not None:
+                    hint = await self._missing_target_hint(session, request)
+                    if hint:
+                        # Still a timeout (delivery semantics are unchanged); only the
+                        # message is replaced so the model can pick a ref and move on.
+                        data["error"]["message"] = hint[0]
+                        data["suggestions"] = hint[1]
                 if observation:
                     observation["last_action"] = {
                         "action": request["action"],
@@ -191,6 +198,35 @@ class BrowserUseTool(Tool):
                         "The browser has not started. observe cannot recover this state. Use doctor to inspect installation and executable_path; resolve the reported startup error, then call open(url)."
                     )
                 return self._result(False, request["action"], data)
+
+    async def _missing_target_hint(self, session, request):
+        """(message, suggestions) when a semantic target matched no element at all.
+
+        A raw Playwright call log gave a small model no way to tell "this selector
+        finds nothing" from "found but not clickable", so it repeated the call.
+        """
+        target = request.get("target")
+        if not isinstance(target, dict) or "ref" in target or "css" in target:
+            return None
+        try:
+            locator = await asyncio.wait_for(session.target(target), 3)
+            if await asyncio.wait_for(locator.count(), 3):
+                return None  # the element exists; the action failed for another reason
+        except Exception:
+            return None
+        suggestions = session.suggest_controls(target)
+        listing = "; ".join(
+            f'ref {row["ref"]} {row["role"]} "{row["name"]}"' for row in suggestions
+        )
+        message = (
+            f"No element matches target {json.dumps(target, ensure_ascii=False)}."
+            + (
+                f" Retry with one of the observed controls by ref: {listing}."
+                if listing
+                else " Observe the page and use a ref from the observation."
+            )
+        )
+        return message, suggestions
 
     def _result(self, success, action, data):
         observation = data.get("observation", {})

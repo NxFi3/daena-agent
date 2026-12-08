@@ -13,6 +13,21 @@ from .contracts import BrowserError
 from .dom import COLLECT
 from .executable import resolve_executable
 
+# Roles whose accessible name is their own text (no <label> element involved).
+LABEL_FALLBACK_ROLES = (
+    "button",
+    "link",
+    "tab",
+    "menuitem",
+    "option",
+    "switch",
+    "checkbox",
+    "radio",
+    "textbox",
+    "combobox",
+    "searchbox",
+)
+
 
 class BrowserSession:
     def __init__(self, workspace, session, config):
@@ -303,6 +318,30 @@ class BrowserSession:
         self.latest = observation
         return observation
 
+    def suggest_controls(self, spec, limit=8):
+        """Observed controls (ref, role, name) closest to a target that matched nothing."""
+        wanted = " ".join(
+            str(spec.get(key) or "")
+            for key in ("name", "label", "text", "placeholder")
+        ).casefold().strip()
+        rows = [
+            row
+            for row in (self.latest or {}).get("elements") or []
+            if isinstance(row, dict) and row.get("ref") and row.get("name")
+        ]
+
+        def related(row):
+            name = str(row["name"]).casefold()
+            return bool(wanted) and (wanted in name or name in wanted)
+
+        ordered = [row for row in rows if related(row)] + [
+            row for row in rows if not related(row)
+        ]
+        return [
+            dict(ref=row["ref"], role=row.get("role", ""), name=str(row["name"])[:60])
+            for row in ordered[:limit]
+        ]
+
     async def target(self, spec, *, wait=False):
         page = await self.select_page()
         if "ref" in spec:
@@ -335,6 +374,13 @@ class BrowserSession:
             )
         elif "label" in spec:
             loc = frame.get_by_label(spec["label"], exact=True)
+            if await loc.count() == 0:
+                # get_by_label only knows <label>/aria-label. A button, link or tab
+                # is named by its own text, so match the accessible name as well.
+                for role in LABEL_FALLBACK_ROLES:
+                    loc = loc.or_(
+                        frame.get_by_role(role, name=spec["label"], exact=True)
+                    )
         elif "placeholder" in spec:
             loc = frame.get_by_placeholder(spec["placeholder"], exact=True)
         elif "text" in spec:

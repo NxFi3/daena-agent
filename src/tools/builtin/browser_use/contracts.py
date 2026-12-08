@@ -44,11 +44,14 @@ TARGET = {
     "properties": {
         "ref": {
             "type": "string",
-            "description": "Opaque element reference from the latest observation.",
+            "description": "Opaque element reference from the latest observation. Prefer this over any other selector.",
         },
         "role": {"type": "string"},
         "name": {"type": "string"},
-        "label": {"type": "string"},
+        "label": {
+            "type": "string",
+            "description": "Exact form label, aria-label, or the visible name of a button/link/tab.",
+        },
         "placeholder": {"type": "string"},
         "text": {"type": "string"},
         "css": {"type": "string"},
