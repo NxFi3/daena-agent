@@ -85,3 +85,9 @@ def test_wait_text_is_substring_and_state_without_target_is_lenient(browser, sit
     ok(browser, "wait", state="visible", text="Question 1")
     data = ok(browser, "wait", state="visible")
     assert "note" in data
+
+
+def test_mouse_click_selects_a_widget(browser, site):
+    ok(browser, "open", url=site)
+    data = ok(browser, "click", target={"text": "Beta"}, mouse=True)["observation"]
+    assert [e["name"] for e in data["elements"] if e.get("selected")] == ["Beta"]

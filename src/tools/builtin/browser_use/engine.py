@@ -95,8 +95,10 @@ class BrowserSession:
                     options["executable_path"] = executable
                 self.executable = executable
                 self.executable_source = source
+                profile = self.config.get("user_data_dir")
+                profile = str(Path(profile).expanduser()) if profile else str(self.root / "profile")
                 self.context = await self.pw.chromium.launch_persistent_context(
-                    str(self.root / "profile"), **options
+                    profile, **options
                 )
             self.context.on("page", self.register_page)
             self.context.on("close", self.context_closed)
@@ -601,7 +603,23 @@ class BrowserSession:
                 finally:
                     await page.mouse.up(button=request.get("button", "left"))
         elif action in {"click", "hover", "fill", "press", "select", "check", "upload"}:
-            if action == "click":
+            if action == "click" and request.get("mouse"):
+                # Human-like pointer: scroll into view, glide the real mouse to the
+                # element and press/release. Works where synthetic clicks are ignored.
+                await target.scroll_into_view_if_needed(timeout=timeout)
+                box = await target.bounding_box()
+                if not box:
+                    raise BrowserError("target_not_visible", "Element has no visible box to click.")
+                import random
+                x = box["x"] + box["width"] * random.uniform(0.35, 0.65)
+                y = box["y"] + box["height"] * random.uniform(0.35, 0.65)
+                await page.mouse.move(x - random.uniform(20, 60), y - random.uniform(10, 40))
+                await page.mouse.move(x, y, steps=random.randint(8, 16))
+                await asyncio.sleep(random.uniform(0.04, 0.12))
+                await page.mouse.down(button=request.get("button", "left"))
+                await asyncio.sleep(random.uniform(0.03, 0.09))
+                await page.mouse.up(button=request.get("button", "left"))
+            elif action == "click":
                 await target.click(
                     timeout=timeout,
                     no_wait_after=True,

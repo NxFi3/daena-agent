@@ -83,6 +83,7 @@ SCHEMA = {
             "enum": ["left", "right", "middle"],
             "default": "left",
         },
+        "mouse": {"type": "boolean", "description": "click only: move a real mouse pointer to the element and press it (human-like). Use when a normal click has no effect."},
         "click_count": {"type": "integer", "minimum": 1, "maximum": 2, "default": 1},
         "position": {
             "type": "object",
