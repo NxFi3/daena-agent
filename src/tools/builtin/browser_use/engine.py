@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import importlib.util
 import json
+import re
 import os
 from pathlib import Path
 import time
@@ -45,6 +46,7 @@ class BrowserSession:
         self.attached = False
         self.pages, self.frames, self.refs = {}, {}, {}
         self.dialogs, self.downloads = {}, {}
+        self.inflight = {}
         self.latest = None
         self.visual_capture = None
         self.lock = asyncio.Lock()
@@ -121,6 +123,11 @@ class BrowserSession:
         tab = "tab_" + uuid.uuid4().hex[:10]
         self.pages[tab] = page
         page.on("dialog", lambda dialog: self.dialogs.__setitem__(tab, dialog))
+        inflight = self.inflight.setdefault(tab, set())
+        track = lambda r: inflight.add(r) if r.resource_type in {"xhr", "fetch", "document"} else None
+        page.on("request", track)
+        page.on("requestfinished", lambda r: inflight.discard(r))
+        page.on("requestfailed", lambda r: inflight.discard(r))
         page.on(
             "download",
             lambda download: self.downloads.__setitem__(
@@ -271,11 +278,23 @@ class BrowserSession:
             groups.append(group)
         records = [r for row in zip_longest(*groups) for r in row if r is not None]
         query = request.get("query", "").casefold()
-        matches = [
-            r
-            for r in records
-            if not query or query in json.dumps(r, ensure_ascii=False).casefold()
-        ]
+        blobs = [json.dumps(r, ensure_ascii=False).casefold() for r in records]
+        query_note = None
+        if not query:
+            matches = records
+        else:
+            matches = [r for r, b in zip(records, blobs) if query in b]
+            if not matches:
+                words = {w for w in re.split(r"\W+", query) if len(w) > 1}
+                scored = sorted(
+                    ((sum(w in b for w in words), n) for n, b in enumerate(blobs)),
+                    key=lambda t: (-t[0], t[1]),
+                )
+                matches = [records[n] for sc, n in scored if sc > 0]
+                query_note = "query matched words, not the exact phrase"
+            if not matches:
+                matches = records
+                query_note = "query matched no control; showing all controls (query is a substring filter, not a search of page text; use read for text)"
         offset, limit = request.get("offset", 0), request.get("limit", 40)
         visible_records = matches[offset : offset + limit]
         elements = []
@@ -309,6 +328,8 @@ class BrowserSession:
         )
         if errors:
             observation["frame_errors"] = errors
+        if query_note:
+            observation["query_note"] = query_note
         observation["observation_metrics"] = {
             "duration_ms": round((time.perf_counter() - observed_start) * 1000, 1),
             "element_handles": len(self.refs),
@@ -317,6 +338,31 @@ class BrowserSession:
         }
         self.latest = observation
         return observation
+
+    async def settle(self, page, max_ms):
+        """Wait until XHR/fetch requests have finished and the DOM has been quiet for
+        300ms (or max_ms), so the returned observation shows the result of the action
+        and not an in-flight 'sending' state."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + max_ms / 1000
+        inflight = self.inflight.get(self.tab_id(page), set())
+        try:
+            while loop.time() < deadline:
+                if inflight:
+                    await asyncio.sleep(0.05)
+                    continue
+                remaining = max(100, int((deadline - loop.time()) * 1000))
+                await asyncio.wait_for(page.evaluate("""(max) => new Promise(done => {
+                    let timer; const end = () => { obs.disconnect(); done(); };
+                    const bump = () => { clearTimeout(timer); timer = setTimeout(end, 300); };
+                    const obs = new MutationObserver(bump);
+                    obs.observe(document.documentElement, {subtree:true, childList:true, attributes:true, characterData:true});
+                    bump(); setTimeout(end, max);
+                })""", remaining), remaining / 1000 + 1)
+                if not inflight:
+                    break
+        except Exception:
+            pass
 
     def suggest_controls(self, spec, limit=8):
         """Observed controls (ref, role, name) closest to a target that matched nothing."""
@@ -656,7 +702,7 @@ class BrowserSession:
                 "visible" if target or "text" in request else "domcontentloaded",
             )
             if "text" in request and not target:
-                target = page.get_by_text(request["text"], exact=True)
+                target = page.get_by_text(request["text"], exact=False).first
             if target:
                 if hasattr(target, "wait_for"):
                     await target.wait_for(state=state, timeout=timeout)
@@ -669,11 +715,10 @@ class BrowserSession:
                     await target.wait_for_element_state(state, timeout=timeout)
             else:
                 if state not in {"load", "domcontentloaded"}:
-                    raise BrowserError(
-                        "invalid_arguments",
-                        "Page wait requires load/domcontentloaded; element states require target.",
-                    )
+                    extra["note"] = "no target/text given; waited for page load and DOM quiet instead. Pass text or target to wait for an element state."
+                    state = "domcontentloaded"
                 await page.wait_for_load_state(state, timeout=timeout)
+                await self.settle(page, 3000)
             extra["verification"] = dict(
                 status="verified",
                 condition={
@@ -682,6 +727,8 @@ class BrowserSession:
             )
         if not read_only:
             self.delivery = "completed"
+            if action in {"click", "click_at", "press", "select", "check", "fill", "dialog"}:
+                await self.settle(page, 1500)
         # Navigation can replace documents between frames. An observation failure
         # must not turn a delivered operation into an instruction to repeat it.
         try:

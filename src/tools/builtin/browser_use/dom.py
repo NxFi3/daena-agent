@@ -50,6 +50,34 @@ COLLECT = r"""(limit) => {
       if (e.tagName === 'SELECT') record.options = Array.from(e.options).slice(0,40).map(o=>({value:o.value,label:tidy(o.label),selected:o.selected}));
       records.push(record);
     }
+    // Custom widgets: clickable divs/spans/labels with no semantic role. Take the
+    // outermost element whose cursor is a pointer, skipping anything already
+    // matched above or living inside a semantic control.
+    let scanned = 0;
+    for (const e of root.querySelectorAll('div,span,li,label,p,td,img,svg,section,article')) {
+      if (++scanned > 4000) break;
+      if (e.matches(CONTROL_SELECTOR) || e.closest(CONTROL_SELECTOR)) continue;
+      if (!visible(e)) continue;
+      const s = getComputedStyle(e);
+      if (s.cursor !== 'pointer' && !e.hasAttribute('onclick')) continue;
+      const parent = e.parentElement;
+      if (parent && parent !== document.body && getComputedStyle(parent).cursor === 'pointer' && !parent.matches(CONTROL_SELECTOR)) continue;
+      total++;
+      if (nodes.length >= limit) continue;
+      nodes.push(e);
+      const r = e.getBoundingClientRect();
+      const x = Math.max(0, r.left) + (Math.min(innerWidth, r.right) - Math.max(0, r.left)) / 2;
+      const y = Math.max(0, r.top) + (Math.min(innerHeight, r.bottom) - Math.max(0, r.top)) / 2;
+      const hit = e.getRootNode().elementFromPoint?.(x, y);
+      const inView = r.bottom > 0 && r.right > 0 && r.top < innerHeight && r.left < innerWidth;
+      const rec = {role:'control', name:tidy(e.innerText || e.getAttribute('alt') || e.getAttribute('title')),
+        tag:e.tagName.toLowerCase(), visible:true, disabled:e.getAttribute('aria-disabled') === 'true' || s.pointerEvents === 'none',
+        focused:false, clickable:true, in_viewport:inView};
+      if (inView && hit) rec.occluded = hit !== e && !e.contains(hit);
+      const cls = (e.getAttribute('class') || '');
+      if (/\b(selected|active|checked|chosen)\b/i.test(cls) || e.getAttribute('aria-selected') === 'true') rec.selected = true;
+      records.push(rec);
+    }
     // Open shadow roots need a separate scan, including non-interactive hosts.
     for (const host of root.querySelectorAll('*')) {
       if (host.shadowRoot) walk(host.shadowRoot);

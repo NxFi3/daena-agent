@@ -175,6 +175,8 @@ def validate(request):
         "save_download": ("download_id", "path"),
         "dialog": ("accept",),
     }
+    if action == "click" and "target" not in request and "coordinate" in request:
+        raise BrowserError("invalid_arguments", "click takes a target (ref from observe, or role/text/css). For pixel coordinates use click_at with a screenshot snapshot_id; custom clickable widgets appear in observe as role 'control'.")
     for key in required.get(action, ()):
         if key not in request:
             raise BrowserError("invalid_arguments", f"{action} requires {key}.")
