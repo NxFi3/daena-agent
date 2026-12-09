@@ -90,9 +90,11 @@ def test_reasoning_and_tools_are_inline_disclosures(app):
 
     card.add_tool_call("read_file", {"file_path": "README.md"})
     assert not card.tools.isHidden()
-    assert card.tools.details.isHidden()
-    card.tools._toggle()
+    row = card.tools.details.rows[0]
     assert not card.tools.details.isHidden()
+    assert row.body.isHidden()
+    row.toggle()
+    assert not row.body.isHidden()
     card.add_tool_result("read_file", True, "Read README.md")
     assert "README.md" in card.tools.details.toPlainText()
 

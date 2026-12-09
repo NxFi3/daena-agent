@@ -58,14 +58,13 @@ def test_activity_keeps_narration_and_parallel_receipts_in_order(qt_app):
     assert blocks.index(card.phases[0][1]) < blocks.index(card.tool_groups[0])
     assert blocks.index(card.tool_groups[0]) < blocks.index(card.phases[1][1])
     assert blocks.index(card.phases[1][1]) < blocks.index(card.tool_groups[1])
-    assert card.work.isHidden()
-    assert card.body.toPlainText() == "Finished."
-    assert "1 failed" in card.previous_activity.text()
-    card._toggle_activity()
     assert not card.work.isHidden()
-    assert card.tool_groups[0].details.isHidden()
-    card.tool_groups[0]._toggle()
-    assert "Read B" in card.tool_groups[0].details.toPlainText()
+    assert card.body.toPlainText() == "Finished."
+    first = card.tool_groups[0]
+    assert "1 failed" in first.summary_label.text()
+    assert [row.call["status"] for row in first.details.rows] == ["failed", "complete"]
+    assert all(row.body.isHidden() for row in first.details.rows)
+    assert "Read B" in first.details.toPlainText()
     view.close()
 
 
@@ -90,7 +89,7 @@ def test_replay_uses_ordered_activity_and_preserves_interrupted_draft(qt_app):
     assert card.text == "Partial draft"
     assert len(card.tool_groups) == 2
     assert card.tool_groups[-1].calls[0]["status"] == "unfinished"
-    assert card.work.isHidden()
+    assert not card.work.isHidden()
     assert view.live is None
     view.close()
 

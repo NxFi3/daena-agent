@@ -2,11 +2,19 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 from html import escape
+import re
 
 from PySide6.QtCore import Qt, Signal, QTimer
-from PySide6.QtGui import QTextCursor, QTextBlockFormat, QColor, QDesktopServices
+from PySide6.QtGui import (
+    QTextCursor,
+    QTextBlockFormat,
+    QTextCharFormat,
+    QSyntaxHighlighter,
+    QColor,
+    QDesktopServices,
+    QFontMetrics,
+)
 from PySide6.QtWidgets import (
     QApplication,
     QFrame,
@@ -23,6 +31,15 @@ from PySide6.QtWidgets import (
 )
 
 from src.studio.theme import markdown_css, palette_for_theme
+from src.studio.toolview import (
+    group_summary,
+    input_blocks,
+    is_rtl,
+    output_blocks,
+    split_markdown,
+    tool_target,
+    tool_title,
+)
 
 
 class Composer(QPlainTextEdit):
@@ -62,7 +79,7 @@ class Composer(QPlainTextEdit):
 
 
 class MarkdownBody(QTextBrowser):
-    """Size short messages to their contents; long code keeps an internal scroll."""
+    """One run of prose, sized to its contents, with per-paragraph direction."""
 
     def __init__(self, theme="dark"):
         super().__init__()
@@ -71,13 +88,15 @@ class MarkdownBody(QTextBrowser):
         self.setOpenLinks(False)
         self.anchorClicked.connect(self._open_link)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.document().setDefaultStyleSheet(markdown_css(theme))
+        self.document().setDocumentMargin(0)
         self._resize_timer = QTimer(self)
         self._resize_timer.setSingleShot(True)
         self._resize_timer.timeout.connect(self._apply_reflow)
         self.document().documentLayout().documentSizeChanged.connect(self.reflow)
-        self.setMinimumHeight(36)
+        self.setMinimumHeight(20)
 
     def setMarkdown(self, text):
         self._markdown_text = text
@@ -90,15 +109,11 @@ class MarkdownBody(QTextBrowser):
         while block.isValid():
             cursor.setPosition(block.position())
             fmt = block.blockFormat()
-            fmt.setLineHeight(140, QTextBlockFormat.ProportionalHeight.value)
-            fmt.setTopMargin(12 if fmt.headingLevel() else 3)
-            fmt.setBottomMargin(9)
-            if fmt.nonBreakableLines():
-                fmt.setBackground(QColor(palette_for_theme(self._theme)["code"]))
-                fmt.setLeftMargin(12)
-                fmt.setRightMargin(12)
-                fmt.setTopMargin(5)
-                fmt.setBottomMargin(5)
+            fmt.setLineHeight(145, QTextBlockFormat.ProportionalHeight.value)
+            fmt.setTopMargin(12 if fmt.headingLevel() else 2)
+            fmt.setBottomMargin(8 if block.next().isValid() else 0)
+            if is_rtl(block.text()):
+                fmt.setLayoutDirection(Qt.RightToLeft)
             cursor.setBlockFormat(fmt)
             block = block.next()
         cursor.endEditBlock()
@@ -118,6 +133,10 @@ class MarkdownBody(QTextBrowser):
         super().resizeEvent(event)
         self.reflow()
 
+    def wheelEvent(self, event):
+        # The conversation scrolls, never a single paragraph.
+        event.ignore()
+
     def reflow(self, *args):
         if hasattr(self, "_resize_timer") and not self._resize_timer.isActive():
             self._resize_timer.start(0)
@@ -126,95 +145,439 @@ class MarkdownBody(QTextBrowser):
         width = max(80, self.viewport().width())
         if abs(self.document().textWidth() - width) > 1:
             self.document().setTextWidth(width)
-        # Avoid a nested scrollbar for normal long answers/code blocks.
-        height = max(36, min(16000, int(self.document().size().height()) + 20))
+        height = max(20, int(self.document().size().height()) + 4)
         if self.height() != height:
             self.setFixedHeight(height)
 
-    def append_text(self, text):
-        cursor = self.textCursor()
-        cursor.movePosition(QTextCursor.End)
-        cursor.insertText(text)
-        self.setTextCursor(cursor)
-        self.reflow()
+
+_KEYWORDS = (
+    "and|as|assert|async|await|break|case|catch|class|const|continue|def|del|do|"
+    "elif|else|enum|except|export|extends|False|false|finally|fn|for|from|func|"
+    "function|global|if|impl|import|in|interface|is|lambda|let|match|mut|new|None|"
+    "nonlocal|not|null|or|pass|pub|raise|return|self|static|struct|switch|this|"
+    "throw|True|true|try|type|use|var|void|while|with|yield|then|fi|done|esac"
+)
+_TOKENS = (
+    ("syn_keyword", re.compile(rf"\b(?:{_KEYWORDS})\b")),
+    ("syn_number", re.compile(r"\b\d+(?:\.\d+)?\b")),
+    ("syn_string", re.compile(r""""(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'""")),
+)
+_HASH_COMMENTS = {"py", "python", "bash", "sh", "shell", "yaml", "yml", "toml", "ruby"}
+_SLASH_COMMENTS = {
+    "js", "jsx", "ts", "tsx", "javascript", "typescript", "c", "cpp", "java",
+    "go", "rust", "rs", "kotlin", "swift", "css",
+}
+
+
+class CodeHighlighter(QSyntaxHighlighter):
+    def __init__(self, document, language, theme):
+        super().__init__(document)
+        self.language = str(language).lower()
+        self.theme = theme
+
+    def _paint(self, start, length, token):
+        fmt = QTextCharFormat()
+        fmt.setForeground(QColor(palette_for_theme(self.theme)[token]))
+        self.setFormat(start, length, fmt)
+
+    def highlightBlock(self, text):
+        if len(text) > 2000:
+            return
+        if self.language in {"diff", "patch"}:
+            if text.startswith("+"):
+                self._paint(0, len(text), "diff_add")
+            elif text.startswith("-"):
+                self._paint(0, len(text), "diff_del")
+            elif text.startswith(("@@", "***")):
+                self._paint(0, len(text), "dim")
+            return
+        if self.language in {"", "text", "txt"}:
+            return
+        strings = []
+        for token, pattern in _TOKENS:
+            for match in pattern.finditer(text):
+                self._paint(match.start(), match.end() - match.start(), token)
+                if token == "syn_string":
+                    strings.append(match.span())
+        marker = (
+            "#"
+            if self.language in _HASH_COMMENTS
+            else "//" if self.language in _SLASH_COMMENTS else ""
+        )
+        position = text.find(marker) if marker else -1
+        while position >= 0:
+            if not any(a <= position < b for a, b in strings):
+                self._paint(position, len(text) - position, "dim")
+                break
+            position = text.find(marker, position + 1)
+
+
+class CodeBlock(QFrame):
+    """Language header, copy button and a horizontally scrollable code view."""
+
+    def __init__(self, language, code, theme="dark", *, label="", max_height=420):
+        super().__init__()
+        self.setObjectName("codeBlock")
+        self.setLayoutDirection(Qt.LeftToRight)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.language, self.code, self.label = language, "", label
+        self.max_height = max_height
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(1, 1, 1, 6)
+        outer.setSpacing(0)
+        header = QHBoxLayout()
+        header.setContentsMargins(12, 4, 6, 0)
+        self.title = QLabel()
+        self.title.setObjectName("codeLanguage")
+        self.title.setTextFormat(Qt.PlainText)
+        header.addWidget(self.title)
+        header.addStretch(1)
+        self.copy = QToolButton()
+        self.copy.setObjectName("codeCopy")
+        self.copy.setText("Copy")
+        self.copy.setCursor(Qt.PointingHandCursor)
+        self.copy.clicked.connect(self._copy)
+        header.addWidget(self.copy)
+        outer.addLayout(header)
+        self.editor = QPlainTextEdit()
+        self.editor.setObjectName("codeEditor")
+        self.editor.setReadOnly(True)
+        self.editor.setLineWrapMode(QPlainTextEdit.NoWrap)
+        outer.addWidget(self.editor)
+        self.highlighter = CodeHighlighter(self.editor.document(), language, theme)
+        self.update_code(language, code)
+
+    def update_code(self, language, code):
+        self.title.setText(self.label or language or "text")
+        if code == self.code and language == self.language:
+            return
+        self.language, self.code = language, code
+        self.highlighter.language = str(language).lower()
+        self.editor.setPlainText(code)
+        self.editor.ensurePolished()
+        line = QFontMetrics(self.editor.font()).lineSpacing()
+        # + room for the margins and a horizontal scrollbar.
+        height = (code.count("\n") + 1) * line + 28
+        self.editor.setFixedHeight(min(self.max_height, height))
+
+    def set_theme(self, theme):
+        self.highlighter.theme = theme
+        self.highlighter.rehighlight()
+
+    def _copy(self, *args):
+        QApplication.clipboard().setText(self.code)
+        self.copy.setText("Copied ✓")
+        QTimer.singleShot(1500, self, lambda: self.copy.setText("Copy"))
+
+
+class MessageBody(QWidget):
+    """Markdown prose interleaved with real code blocks."""
+
+    def __init__(self, theme="dark"):
+        super().__init__()
+        self._theme = theme
+        self.segments = []  # (kind, widget, source)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Maximum)
+        self._layout = QVBoxLayout(self)
+        self._layout.setContentsMargins(0, 0, 0, 0)
+        self._layout.setSpacing(8)
+
+    def setMarkdown(self, text):
+        self._render(split_markdown(text))
+
+    def setPlainText(self, text):
+        self.setMarkdown(text)
+
+    def _render(self, parts):
+        # Streaming re-renders often, so only touch segments that changed.
+        keep = 0
+        while (
+            keep < min(len(parts), len(self.segments))
+            and self.segments[keep][0] == parts[keep][0]
+        ):
+            keep += 1
+        while len(self.segments) > keep:
+            _, widget, _ = self.segments.pop()
+            self._layout.removeWidget(widget)
+            widget.hide()
+            widget.deleteLater()
+        for index, (kind, language, source) in enumerate(parts):
+            if index < len(self.segments):
+                _, widget, previous = self.segments[index]
+                if previous != (language, source):
+                    if kind == "code":
+                        widget.update_code(language, source)
+                    else:
+                        widget.setMarkdown(source)
+                    self.segments[index] = (kind, widget, (language, source))
+                continue
+            if kind == "code":
+                widget = CodeBlock(language, source, self._theme)
+            else:
+                widget = MarkdownBody(self._theme)
+                widget.setMarkdown(source)
+            self._layout.addWidget(widget)
+            self.segments.append((kind, widget, (language, source)))
+
+    def set_theme(self, theme):
+        self._theme = theme
+        for _, widget, _ in self.segments:
+            widget.set_theme(theme)
+
+    def reflow(self):
+        for kind, widget, _ in self.segments:
+            if kind == "text":
+                widget.reflow()
+
+    def toPlainText(self):
+        return "\n".join(
+            widget.code if kind == "code" else widget.toPlainText()
+            for kind, widget, _ in self.segments
+        )
+
+
+class ClickableRow(QFrame):
+    """A full-width header that opens with the mouse, Enter or Space."""
+
+    clicked = Signal()
+
+    def __init__(self, name):
+        super().__init__()
+        self.setObjectName(name)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setFocusPolicy(Qt.TabFocus)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.LeftButton and self.rect().contains(
+            event.position().toPoint()
+        ):
+            self.clicked.emit()
+        super().mouseReleaseEvent(event)
+
+    def keyPressEvent(self, event):
+        if event.key() in (Qt.Key_Return, Qt.Key_Enter, Qt.Key_Space):
+            self.clicked.emit()
+            return
+        super().keyPressEvent(event)
+
+
+def _label(name, text=""):
+    label = QLabel(text)
+    label.setObjectName(name)
+    label.setTextFormat(Qt.PlainText)
+    return label
+
+
+class ToolRow(QFrame):
+    """One tool call: status, what it did, and its input and output on demand."""
+
+    SPINNER = "◐◓◑◒"
+    SYMBOLS = {"complete": "✓", "failed": "✕", "unfinished": "!"}
+
+    def __init__(self, call, theme="dark"):
+        super().__init__()
+        self.setObjectName("toolRow")
+        self.call, self.theme = call, theme
+        self.expanded = False
+        self._frame = 0
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(1, 1, 1, 1)
+        outer.setSpacing(0)
+        self.header = ClickableRow("toolHeader")
+        line = QHBoxLayout(self.header)
+        line.setContentsMargins(12, 8, 12, 8)
+        line.setSpacing(9)
+        self.icon = _label("toolIcon")
+        self.icon.setFixedWidth(16)
+        line.addWidget(self.icon)
+        self.title = _label("toolTitle")
+        line.addWidget(self.title)
+        self.target = _label("toolTarget")
+        self.target.setLayoutDirection(Qt.LeftToRight)
+        self.target.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        line.addWidget(self.target, 1)
+        self.meta = _label("toolMeta")
+        line.addWidget(self.meta)
+        self.chevron = _label("toolMeta", "›")
+        line.addWidget(self.chevron)
+        self.header.clicked.connect(self.toggle)
+        outer.addWidget(self.header)
+        self.body = QWidget()
+        self.body.setObjectName("toolBody")
+        self.body_layout = QVBoxLayout(self.body)
+        self.body_layout.setContentsMargins(10, 2, 10, 10)
+        self.body_layout.setSpacing(8)
+        self.body.hide()
+        outer.addWidget(self.body)
+        self._spin = QTimer(self)
+        self._spin.setInterval(140)
+        self._spin.timeout.connect(self._tick)
+        self.refresh()
+
+    def _tick(self):
+        self._frame = (self._frame + 1) % len(self.SPINNER)
+        self.icon.setText(self.SPINNER[self._frame])
+
+    def refresh(self):
+        call = self.call
+        running = call["status"] == "running"
+        if running:
+            self.icon.setText(self.SPINNER[self._frame])
+            self._spin.start()
+        else:
+            self._spin.stop()
+            self.icon.setText(self.SYMBOLS[call["status"]])
+        self.icon.setProperty("state", call["status"])
+        self.icon.style().unpolish(self.icon)
+        self.icon.style().polish(self.icon)
+        self.title.setText(tool_title(call["name"], running))
+        target = tool_target(call["name"], call["arguments"])
+        self.target.setText(target)
+        self.target.setToolTip(target)
+        meta = []
+        if call["status"] == "failed":
+            meta.append("Failed")
+        elif call["status"] == "unfinished":
+            meta.append("No result")
+        if call.get("duration") is not None and call["duration"] >= 0.1:
+            meta.append(f"{call['duration']:.1f}s")
+        self.meta.setText(" · ".join(meta))
+        if self.expanded:
+            self._build_body()
+
+    def toggle(self):
+        self.set_expanded(not self.expanded)
+
+    def set_expanded(self, expanded):
+        self.expanded = expanded
+        if expanded:
+            self._build_body()
+        self.body.setVisible(expanded)
+        self.chevron.setText("⌄" if expanded else "›")
+
+    def _build_body(self):
+        # Built lazily: most receipts are never opened.
+        while self.body_layout.count():
+            widget = self.body_layout.takeAt(0).widget()
+            if widget is not None:
+                widget.hide()
+                widget.deleteLater()
+        call = self.call
+        blocks = input_blocks(call["name"], call["arguments"])
+        if call["status"] != "running":
+            blocks += output_blocks(call["name"], call.get("content"), call["summary"])
+        for label, language, text in blocks:
+            self.body_layout.addWidget(
+                CodeBlock(language, text, self.theme, label=label, max_height=300)
+            )
+        if not blocks:
+            self.body_layout.addWidget(_label("toolMeta", "Waiting for the result…"))
+
+    def set_theme(self, theme):
+        self.theme = theme
+        if self.expanded:
+            self._build_body()
+
+    def plain_text(self):
+        call = self.call
+        parts = [f"{call['name']} · {call['status']}"]
+        if call["arguments"]:
+            parts += [text for _, _, text in input_blocks(call["name"], call["arguments"])]
+            parts.append(str(call["arguments"])[:1200])
+        if call["summary"]:
+            parts.append(call["summary"][:1200])
+        return "\n".join(parts)
+
+
+class _RowList(QWidget):
+    def __init__(self):
+        super().__init__()
+        self.rows = []
+        self.box = QVBoxLayout(self)
+        self.box.setContentsMargins(0, 0, 0, 0)
+        self.box.setSpacing(6)
+
+    def toPlainText(self):
+        return "\n".join(row.plain_text() for row in self.rows)
 
 
 class ToolActivity(QFrame):
-    """Collect per-turn receipts for diagnostics without cluttering the chat."""
+    """Consecutive tool calls, with a summary line when there are several."""
 
-    def __init__(self):
+    AUTO_COLLAPSE = 4
+
+    def __init__(self, theme="dark"):
         super().__init__()
         self.setObjectName("toolActivity")
+        self.theme = theme
         self.calls = []
+        self._expanded = True
+        self._user_toggled = False
         outer = QVBoxLayout(self)
-        outer.setContentsMargins(0, 4, 0, 4)
-        outer.setSpacing(4)
-        self.toggle = QLabel()
-        self.toggle.setObjectName("activityLink")
-        self.toggle.setTextFormat(Qt.RichText)
-        self.toggle.setOpenExternalLinks(False)
-        self.toggle.setText(
-            '<a href="toggle" style="color: #8d8d85; text-decoration: none;">› &nbsp; Tool calls</a>'
-        )
-        self.toggle.linkActivated.connect(self._toggle)
-        outer.addWidget(self.toggle, alignment=Qt.AlignLeft)
-        self._expanded = False
-        self.details = QPlainTextEdit()
-        self.details.setReadOnly(True)
-        self.details.setMaximumHeight(190)
-        self.details.setObjectName("toolReceipts")
-        self.details.hide()
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(6)
+        self.toggle = ClickableRow("toolSummary")
+        line = QHBoxLayout(self.toggle)
+        line.setContentsMargins(2, 3, 2, 3)
+        self.summary_label = _label("activityLink")
+        line.addWidget(self.summary_label)
+        line.addStretch(1)
+        self.toggle.clicked.connect(self._toggle)
+        self.toggle.hide()
+        outer.addWidget(self.toggle)
+        self.details = _RowList()
         outer.addWidget(self.details)
-        self.preview = QLabel()
-        self.preview.setObjectName("toolPreview")
+        self.preview = QLabel(self)
         self.preview.setTextFormat(Qt.PlainText)
-        self.preview.setWordWrap(True)
         self.preview.hide()
         self.hide()
 
     def _toggle(self, *args):
-        self._expanded = not self._expanded
-        self.details.setVisible(self._expanded)
-        arrow = "⌄" if self._expanded else "›"
-        self.toggle.setText(
-            f'<a href="toggle" style="color: #8d8d85; text-decoration: none;">{arrow} &nbsp; {escape(self._label().strip())}</a>'
-        )
+        self._user_toggled = True
+        self.set_expanded(not self._expanded)
+
+    def set_expanded(self, expanded):
+        self._expanded = expanded
+        self.details.setVisible(expanded)
+        self._refresh()
+
+    def settle(self):
+        """Fold a long finished run, unless the reader chose otherwise."""
+        done = all(call["status"] != "running" for call in self.calls)
+        if done and not self._user_toggled and len(self.calls) >= self.AUTO_COLLAPSE:
+            self.set_expanded(False)
 
     def _label(self):
-        pending = sum(call["status"] == "running" for call in self.calls)
         failed = sum(call["status"] == "failed" for call in self.calls)
         unfinished = sum(call["status"] == "unfinished" for call in self.calls)
-        count = len(self.calls)
-        if pending:
-            return f"  Working with {count} tool{'s' if count != 1 else ''} · {pending} running"
-        names = list(
-            dict.fromkeys(call["name"].replace("_", " ") for call in self.calls)
-        )
-        summary = ", ".join(names[:3])
-        if len(names) > 3:
-            summary += f" +{len(names) - 3} more"
         return (
-            f"Used {summary} · {count} call{'s' if count != 1 else ''}"
+            group_summary([call["name"] for call in self.calls])
             + (f" · {failed} failed" if failed else "")
             + (f" · {unfinished} unfinished" if unfinished else "")
         )
 
-    def add_call(self, name, arguments=None, call_id=None):
-        self.calls.append(
-            {
-                "name": str(name),
-                "call_id": call_id,
-                "arguments": arguments,
-                "status": "running",
-                "summary": "",
-            }
-        )
+    def add_call(self, name, arguments=None, call_id=None, at=None):
+        call = {
+            "name": str(name),
+            "call_id": call_id,
+            "arguments": arguments,
+            "status": "running",
+            "summary": "",
+            "content": None,
+            "started": at,
+            "duration": None,
+        }
+        self.calls.append(call)
+        row = ToolRow(call, self.theme)
+        self.details.rows.append(row)
+        self.details.box.addWidget(row)
         self.show()
         self._refresh()
 
-    def finish_call(self, name, success, summary="", call_id=None):
-        # The runtime emits results in dispatch order and does not expose a call ID.
-        for call in self.calls:
+    def finish_call(
+        self, name, success, summary="", call_id=None, content=None, at=None
+    ):
+        for call, row in zip(self.calls, self.details.rows):
             if call["status"] == "running" and (
                 call["call_id"] == call_id
                 if call_id
@@ -222,64 +585,97 @@ class ToolActivity(QFrame):
             ):
                 call["status"] = "complete" if success else "failed"
                 call["summary"] = str(summary)
+                call["content"] = content
+                if at is not None and call["started"] is not None:
+                    call["duration"] = max(0.0, at - call["started"])
+                row.refresh()
                 break
         self._refresh()
 
     def finalize(self):
-        for call in self.calls:
+        for call, row in zip(self.calls, self.details.rows):
             if call["status"] == "running":
                 call["status"] = "unfinished"
                 call["summary"] = "No result receipt before the run ended"
+                row.refresh()
         if self.calls:
             self._refresh()
+            self.settle()
+
+    def set_theme(self, theme):
+        self.theme = theme
+        for row in self.details.rows:
+            row.set_theme(theme)
 
     def _refresh(self):
-        import json
-
-        lines = []
-        previews = []
-        for index, call in enumerate(self.calls, 1):
-            symbol = {
-                "running": "…",
-                "complete": "✓",
-                "failed": "×",
-                "unfinished": "!",
-            }[call["status"]]
-            lines.append(f"{index}. {symbol} {call['name']}")
-            args = call["arguments"]
-            target = ""
-            if isinstance(args, dict):
-                target = next(
-                    (
-                        str(args[key])
-                        for key in ("file_path", "path", "query", "url")
-                        if args.get(key)
-                    ),
-                    "",
-                )
-            previews.append(f"{symbol} {Path(target).name if target else call['name']}")
-            if args:
-                try:
-                    rendered = json.dumps(args, ensure_ascii=False, default=str)
-                except (TypeError, ValueError):
-                    rendered = str(args)
-                lines.append("   " + rendered[:1200])
-            if call["summary"]:
-                lines.append("   " + call["summary"][:1200])
-        self.details.setPlainText("\n".join(lines))
-        visible = previews[-5:]
-        self.preview.setText(
-            "   ·   ".join(visible)
-            + (f"   ·   +{len(previews) - 5} earlier" if len(previews) > 5 else "")
-        )
-        self.show()
+        if not self.calls:
+            return
+        self.toggle.setVisible(len(self.calls) > 1)
         arrow = "⌄" if self._expanded else "›"
-        self.toggle.setText(
-            f'<a href="toggle" style="color: #8d8d85; text-decoration: none;">{arrow} &nbsp; {escape(self._label().strip())}</a>'
+        self.summary_label.setText(f"{self._label()}  {arrow}")
+        self.preview.setText(
+            "   ·   ".join(
+                tool_target(call["name"], call["arguments"]) or call["name"]
+                for call in self.calls[-5:]
+            )
         )
+
+
+class ThinkingBlock(QFrame):
+    """Reasoning for one model step, folded under a quiet header."""
+
+    def __init__(self):
+        super().__init__()
+        self.setObjectName("thinkingBlock")
+        self.expanded = False
+        self.text = ""
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(6)
+        self.button = QLabel()
+        self.button.setObjectName("activityLink")
+        self.button.setTextFormat(Qt.RichText)
+        self.button.setOpenExternalLinks(False)
+        self.button.linkActivated.connect(self.toggle)
+        outer.addWidget(self.button, alignment=Qt.AlignLeft)
+        self.body = QPlainTextEdit()
+        self.body.setObjectName("thinkingText")
+        self.body.setReadOnly(True)
+        self.body.setMaximumHeight(240)
+        self.body.hide()
+        outer.addWidget(self.body)
+        self.title = "Thinking…"
+        self.set_title(self.title)
+        self.button.hide()
+        self.hide()
+
+    def set_title(self, title):
+        self.title = title
+        arrow = "⌄" if self.expanded else "›"
+        self.button.setText(
+            '<a href="toggle" style="color: #8d8d85; text-decoration: none;">'
+            f"{escape(title)} &nbsp;{arrow}</a>"
+        )
+
+    def toggle(self, *args):
+        self.expanded = not self.expanded
+        self.body.setVisible(self.expanded)
+        self.set_title(self.title)
+
+    def append(self, text):
+        self.text = (self.text + text)[-100000:]
+        cursor = self.body.textCursor()
+        cursor.movePosition(QTextCursor.End)
+        cursor.insertText(text)
+        if self.body.document().characterCount() > 110000:
+            self.body.setPlainText(self.text)
+        self.button.show()
+        self.show()
 
 
 class MessageCard(QFrame):
+    """One message. An assistant turn reads top to bottom in the order it happened."""
+
     def __init__(self, speaker, text="", *, user=False, theme="dark"):
         super().__init__()
         self.speaker, self.text, self.reasoning = speaker, str(text), ""
@@ -288,28 +684,23 @@ class MessageCard(QFrame):
         self._user = user
         self._status_base = ""
         self._dots = 0
+        self._work_finished = False
+        self._tools_open = False
+        self._thinking_open = False
         self.setObjectName("userMessage" if user else "assistantMessage")
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Maximum)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(
-            18 if user else 0, 11 if user else 2, 18 if user else 0, 11 if user else 2
+            16 if user else 0, 10 if user else 2, 16 if user else 0, 10 if user else 2
         )
-        layout.setSpacing(6)
-        self.status = QLabel()
-        self.status.setObjectName("thinkingDots")
-        self.status.hide()
-        layout.addWidget(self.status)
-        self._dots_timer = QTimer(self)
-        self._dots_timer.setInterval(420)
-        self._dots_timer.timeout.connect(self._tick_status)
+        layout.setSpacing(8)
+
         self.previous_activity = QLabel(self)
         self.previous_activity.setObjectName("activityLink")
         self.previous_activity.setTextFormat(Qt.RichText)
         self.previous_activity.setOpenExternalLinks(False)
-        self.previous_activity.setText(
-            '<a href="toggle" style="color: #8d8d85; text-decoration: none;">› &nbsp; Previous activity</a>'
-        )
         self.previous_activity.hide()
+        self.previous_activity.linkActivated.connect(self._toggle_activity)
         layout.addWidget(self.previous_activity)
         self._activity_expanded = False
         self.activity_log = QPlainTextEdit(self)
@@ -318,21 +709,26 @@ class MessageCard(QFrame):
         self.activity_log.document().setMaximumBlockCount(150)
         self.activity_log.hide()
         layout.addWidget(self.activity_log)
-        self.previous_activity.linkActivated.connect(self._toggle_activity)
-        self.body = MarkdownBody(theme)
-        layout.addWidget(self.body)
+        self._update_activity_label()
+
         self.work = QFrame()
         self.work.setObjectName("workTimeline")
         self.work_layout = QVBoxLayout(self.work)
-        self.work_layout.setContentsMargins(14, 4, 0, 8)
-        self.work_layout.setSpacing(12)
-        layout.removeWidget(self.activity_log)
-        self.work_layout.addWidget(self.activity_log)
-        layout.insertWidget(layout.indexOf(self.body), self.work)
+        self.work_layout.setContentsMargins(0, 0, 0, 0)
+        self.work_layout.setSpacing(10)
         self.work.hide()
-        self._work_finished = False
-        self._tools_open = False
-        self.tool_groups = []
+        layout.addWidget(self.work)
+        self.body = MessageBody(theme)
+        layout.addWidget(self.body)
+
+        self.status = QLabel()
+        self.status.setObjectName("thinkingDots")
+        self.status.hide()
+        layout.addWidget(self.status)
+        self._dots_timer = QTimer(self)
+        self._dots_timer.setInterval(300)
+        self._dots_timer.timeout.connect(self._tick_status)
+
         actions = QHBoxLayout()
         actions.setContentsMargins(0, 0, 0, 0)
         self.copy_button = QToolButton()
@@ -347,30 +743,10 @@ class MessageCard(QFrame):
             self.copy_button.hide()
         else:
             layout.addLayout(actions)
-        # Receipts/reasoning remain available to history and diagnostics APIs;
-        # they are deliberately not rendered in the conversational surface.
-        self.tools = ToolActivity()
-        self.tool_groups.append(self.tools)
-        self.work_layout.addWidget(self.tools)
-        self.reasoning_button = QLabel(self)
-        self.reasoning_button.setObjectName("activityLink")
-        self.reasoning_button.setTextFormat(Qt.RichText)
-        self.reasoning_button.setOpenExternalLinks(False)
-        self.reasoning_button.setText(
-            '<a href="toggle" style="color: #8d8d85; text-decoration: none;">› &nbsp; Reasoning</a>'
-        )
-        self.reasoning_button.hide()
-        self._reasoning_expanded = False
-        self._render_timer = QTimer(self)
-        self._render_timer.setSingleShot(True)
-        self._render_timer.timeout.connect(self._render_stream_markdown)
-        self.work_layout.insertWidget(0, self.reasoning_button)
-        self.reasoning_body = QPlainTextEdit(self)
-        self.reasoning_body.setReadOnly(True)
-        self.reasoning_body.setMaximumHeight(220)
-        self.reasoning_body.hide()
-        self.work_layout.insertWidget(1, self.reasoning_body)
-        self.reasoning_button.linkActivated.connect(self._toggle_reasoning)
+
+        self.tool_groups = []
+        self._new_thinking()
+        self._new_tools()
         self.details_button = QToolButton(self)
         self.details_button.setCheckable(True)
         self.details_button.setText("▸ Execution details")
@@ -381,81 +757,110 @@ class MessageCard(QFrame):
         self.details.document().setMaximumBlockCount(300)
         self.details.hide()
         self.details_button.toggled.connect(self.details.setVisible)
+        self._render_timer = QTimer(self)
+        self._render_timer.setSingleShot(True)
+        self._render_timer.timeout.connect(self._render_stream_markdown)
         self.set_text(text)
+
+    # -- timeline pieces -------------------------------------------------
+    def _new_thinking(self):
+        self.thinking = ThinkingBlock()
+        self.reasoning_button = self.thinking.button
+        self.reasoning_body = self.thinking.body
+        self.work_layout.addWidget(self.thinking)
+
+    def _new_tools(self):
+        self.tools = ToolActivity(self.theme)
+        self.tool_groups.append(self.tools)
+        self.work_layout.addWidget(self.tools)
+
+    def _move_to_end(self, widget):
+        self.work_layout.removeWidget(widget)
+        self.work_layout.addWidget(widget)
+
+    def _close_thinking(self):
+        if self._thinking_open:
+            self._thinking_open = False
+            self.thinking.set_title("Thought process")
 
     def archive_phase(self):
         """Keep completed narration in its original position during streaming."""
         self._render_timer.stop()
+        self._close_thinking()
         if not self.text.strip():
             return
-        phase = MarkdownBody(self.theme)
+        phase = MessageBody(self.theme)
         phase.setMarkdown(self.text)
         self.work_layout.addWidget(phase)
         self.work.show()
-        self.previous_activity.show()
         self.phases.append((self.text, phase))
-        self._activity_expanded = True
-        self._update_activity_label()
+        self._tools_open = False
         self.set_text("")
 
-    def _copy(self, *args):
-        QApplication.clipboard().setText(self.text)
-        self.copy_button.setText("✓  Copied")
-        QTimer.singleShot(1500, self._reset_copy_label)
+    def discard_attempt(self):
+        """Drop the partial prose and reasoning of a generation being retried."""
+        self.set_text("")
+        if not self._thinking_open:
+            return
+        self._thinking_open = False
+        self.reasoning = self.reasoning[: -len(self.thinking.text) or None]
+        self.work_layout.removeWidget(self.thinking)
+        self.thinking.hide()
+        self.thinking.deleteLater()
+        self._new_thinking()
 
-    def _reset_copy_label(self):
-        try:
-            self.copy_button.setText("⧉  Copy")
-        except RuntimeError:  # the card was deleted before the timer fired
-            pass
+    def _copy(self, *args):
+        parts = [text for text, _ in self.phases] + [self.text]
+        QApplication.clipboard().setText("\n\n".join(p for p in parts if p.strip()))
+        self.copy_button.setText("✓  Copied")
+        QTimer.singleShot(1500, self, lambda: self.copy_button.setText("⧉  Copy"))
 
     def set_theme(self, theme):
         self.theme = theme
         for _, phase in self.phases:
             phase.set_theme(theme)
+        for group in self.tool_groups:
+            group.set_theme(theme)
         self.body.set_theme(theme)
-        if self.text:
-            self.body.setMarkdown(self.text)
-            self.body.reflow()
 
+    def fit_width(self, limit):
+        """Shrink a user bubble to its longest line."""
+        self.body.ensurePolished()
+        font = self.body.font()
+        font.setPixelSize(15)
+        metrics = QFontMetrics(font)
+        longest = max(
+            (metrics.horizontalAdvance(line) for line in self.text.split("\n")),
+            default=0,
+        )
+        if "```" in self.text:
+            longest = limit
+        self.setFixedWidth(max(56, min(limit, longest + 44)))
+
+    # -- status and activity ---------------------------------------------
     def _tick_status(self):
         self._dots = (self._dots + 1) % 4
-        self.status.setText(self._status_base + "." * self._dots)
+        self.status.setText(f"{'✳✴✵✶'[self._dots]}  {self._status_base}…")
 
     def _toggle_activity(self, *args):
         self._activity_expanded = not self._activity_expanded
-        self.work.setVisible(self._activity_expanded)
-        self.activity_log.setVisible(
-            self._activity_expanded and not self.activity_log.document().isEmpty()
-        )
+        self.activity_log.setVisible(self._activity_expanded)
         self._update_activity_label()
 
     def _update_activity_label(self):
-        count = sum(len(group.calls) for group in self.tool_groups)
-        failed = sum(
-            call["status"] == "failed"
-            for group in self.tool_groups
-            for call in group.calls
-        )
-        label = "View activity" if self._work_finished else "Working"
-        if count:
-            label += f" · {count} tool call{'s' if count != 1 else ''}"
-        if failed:
-            label += f" · {failed} failed"
         arrow = "⌄" if self._activity_expanded else "›"
         self.previous_activity.setText(
-            f'<a href="toggle" style="color: #8d8d85; text-decoration: none;">{arrow} &nbsp; {label}</a>'
+            '<a href="toggle" style="color: #8d8d85; text-decoration: none;">'
+            f"Agent activity &nbsp;{arrow}</a>"
         )
 
     def finish_work(self):
         self._render_timer.stop()
         self._render_stream_markdown()
+        self._close_thinking()
         self._work_finished = True
         for group in self.tool_groups:
             group.finalize()
-        self._activity_expanded = False
-        self.work.hide()
-        self._update_activity_label()
 
     def add_activity(self, label):
         if not label:
@@ -464,25 +869,21 @@ class MessageCard(QFrame):
         self.previous_activity.show()
 
     def _toggle_reasoning(self, *args):
-        self._reasoning_expanded = not self._reasoning_expanded
-        self.reasoning_body.setVisible(self._reasoning_expanded)
-        arrow = "⌄" if self._reasoning_expanded else "›"
-        self.reasoning_button.setText(
-            f'<a href="toggle" style="color: #8d8d85; text-decoration: none;">{arrow} &nbsp; Reasoning</a>'
-        )
+        self.thinking.toggle()
 
+    # -- content ---------------------------------------------------------
     def set_text(self, text, *, markdown=True):
         self._render_timer.stop()
         self.text = str(text)
-        if markdown:
-            self.body.setMarkdown(self.text)
-        else:
-            self.body.setPlainText(self.text)
+        self.body.setMarkdown(self.text)
         self.body.setVisible(bool(self.text))
         self.body.reflow()
 
     def append_stream(self, text):
-        self._tools_open = False
+        self._close_thinking()
+        if self._tools_open:
+            self.tools.settle()
+            self._tools_open = False
         self.text += text
         self.body.show()
         if not self._render_timer.isActive():
@@ -493,52 +894,49 @@ class MessageCard(QFrame):
         self.body.reflow()
 
     def append_reasoning(self, text):
-        self.reasoning += text
+        if not self._thinking_open:
+            if self.thinking.text:
+                self._new_thinking()
+            else:
+                self._move_to_end(self.thinking)
+            self.thinking.set_title("Thinking…")
+            self._thinking_open = True
+            self._tools_open = False
         # UI preview is bounded; canonical history belongs to the runtime.
-        self.reasoning = self.reasoning[-100000:]
-        self.reasoning_button.show()
-        self.previous_activity.show()
-        if not self._work_finished:
-            self.work.show()
-            self._activity_expanded = True
-        cursor = self.reasoning_body.textCursor()
-        cursor.movePosition(QTextCursor.End)
-        cursor.insertText(text)
-        if self.reasoning_body.document().characterCount() > 110000:
-            self.reasoning_body.setPlainText(self.reasoning)
+        self.reasoning = (self.reasoning + text)[-100000:]
+        self.thinking.append(text)
+        self.work.show()
 
     def set_status(self, text):
         working = str(text).startswith("●")
-        self._status_base = str(text).rstrip(".… ") if working else ""
-        self._dots = 0
+        self._status_base = str(text).lstrip("● ").rstrip(".… ") if working else ""
         show_outcome = bool(text) and str(text).lower() not in {"completed", "complete"}
-        self.status.setText(str(text) if working or show_outcome else "")
-        self.status.setVisible(working or show_outcome)
         if working:
+            self.status.setText(f"{'✳✴✵✶'[self._dots]}  {self._status_base}…")
             self._dots_timer.start()
         else:
+            self.status.setText(str(text) if show_outcome else "")
             self._dots_timer.stop()
+        self.status.setVisible(working or show_outcome)
 
     def add_detail(self, text):
         self.details.appendPlainText(text)
 
-    def add_tool_call(self, name, arguments=None, call_id=None):
+    def add_tool_call(self, name, arguments=None, call_id=None, at=None):
         self.archive_phase()
         if not self._tools_open:
             if self.tools.calls:
-                self.tools = ToolActivity()
-                self.tool_groups.append(self.tools)
-                self.work_layout.addWidget(self.tools)
-            self.work_layout.removeWidget(self.tools)
-            self.work_layout.addWidget(self.tools)
+                self.tools.settle()
+                self._new_tools()
+            else:
+                self._move_to_end(self.tools)
             self._tools_open = True
-        self.tools.add_call(name, arguments, call_id)
-        self.previous_activity.show()
-        self._activity_expanded = True
+        self.tools.add_call(name, arguments, call_id, at)
         self.work.show()
-        self._update_activity_label()
 
-    def add_tool_result(self, name, success, summary="", call_id=None):
+    def add_tool_result(
+        self, name, success, summary="", call_id=None, content=None, at=None
+    ):
         for group in self.tool_groups:
             if any(
                 call["status"] == "running"
@@ -549,9 +947,8 @@ class MessageCard(QFrame):
                 )
                 for call in group.calls
             ):
-                group.finish_call(name, success, summary, call_id)
+                group.finish_call(name, success, summary, call_id, content, at)
                 break
-        self._update_activity_label()
 
 
 class ConversationView(QScrollArea):
@@ -578,6 +975,21 @@ class ConversationView(QScrollArea):
         self._follow = True
         self.verticalScrollBar().valueChanged.connect(self._track_scroll)
         self.verticalScrollBar().rangeChanged.connect(lambda *_: self.scroll_to_end())
+        self.jump_button = QToolButton(self)
+        self.jump_button.setObjectName("jumpLatest")
+        self.jump_button.setText("↓")
+        self.jump_button.setToolTip("Jump to the latest message")
+        self.jump_button.setCursor(Qt.PointingHandCursor)
+        self.jump_button.setFixedSize(34, 34)
+        self.jump_button.clicked.connect(self._jump_to_end)
+        self.jump_button.hide()
+
+    def _bubble_limit(self):
+        return max(260, min(600, int(self.viewport().width() * 0.75)))
+
+    def _jump_to_end(self):
+        self._follow = True
+        self.scroll_to_end()
 
     def _make_welcome(self):
         host = QWidget()
@@ -641,6 +1053,11 @@ class ConversationView(QScrollArea):
         if hasattr(self, "layout"):
             margin = max(20, (self.viewport().width() - 850) // 2)
             self.layout.setContentsMargins(margin, 20, margin, 36)
+        if hasattr(self, "jump_button"):
+            self.jump_button.move((self.width() - 34) // 2, self.height() - 46)
+        for card in getattr(self, "cards", []):
+            if card.objectName() == "userMessage":
+                card.fit_width(self._bubble_limit())
         if hasattr(self, "welcome_hero"):
             self.welcome_hero.setFixedWidth(
                 max(300, min(600, self.viewport().width() - 76))
@@ -659,6 +1076,8 @@ class ConversationView(QScrollArea):
     def _track_scroll(self, value):
         bar = self.verticalScrollBar()
         self._follow = bar.maximum() - value < 70
+        if hasattr(self, "jump_button"):
+            self.jump_button.setVisible(not self._follow)
 
     def scroll_to_end(self):
         if self._follow:
@@ -678,7 +1097,8 @@ class ConversationView(QScrollArea):
             user=speaker.startswith("You") or speaker == "Queued",
             theme=self.theme,
         )
-        card.setMaximumWidth(640 if card.objectName() == "userMessage" else 780)
+        if card.objectName() == "userMessage":
+            card.fit_width(self._bubble_limit())
         row = QWidget()
         row.setObjectName("messageRow")
         line = QHBoxLayout(row)
@@ -688,11 +1108,6 @@ class ConversationView(QScrollArea):
             line.addStretch(1)
             line.addWidget(card, 0)
         else:
-            avatar = QLabel("✳")
-            avatar.setObjectName("avatar")
-            avatar.setFixedSize(28, 28)
-            avatar.setAlignment(Qt.AlignCenter)
-            line.addWidget(avatar, 0, Qt.AlignTop)
             line.addWidget(card, 1)
         self.layout.insertWidget(self.layout.count() - 1, row)
         self.cards.append(card)
@@ -764,10 +1179,7 @@ class ConversationView(QScrollArea):
             if kind == "generation_start":
                 card.archive_phase()
             elif kind == "generation_retry":
-                card.set_text("")
-                card.reasoning = ""
-                card.reasoning_body.clear()
-                card.reasoning_button.hide()
+                card.discard_attempt()
             elif kind == "content_delta":
                 card.append_stream(event.get("text", ""))
             elif kind == "assistant_message":
@@ -779,6 +1191,7 @@ class ConversationView(QScrollArea):
                     event.get("name", "tool"),
                     event.get("arguments"),
                     event.get("call_id"),
+                    event.get("timestamp"),
                 )
             elif kind == "tool_result":
                 card.add_tool_result(
@@ -786,6 +1199,8 @@ class ConversationView(QScrollArea):
                     bool(event.get("success")),
                     event.get("summary", ""),
                     event.get("call_id"),
+                    event.get("content"),
+                    event.get("timestamp"),
                 )
             elif kind == "final_response":
                 self.finish(

@@ -876,10 +876,7 @@ class StudioWindow(QMainWindow):
             self.pending_text = ""
             self.pending_thought = ""
             if self.transcript.live:
-                self.transcript.live.set_text("")
-                self.transcript.live.reasoning = ""
-                self.transcript.live.reasoning_body.clear()
-                self.transcript.live.reasoning_button.hide()
+                self.transcript.live.discard_attempt()
             attempt = event.get("attempt", 1)
             maximum = event.get("max_attempts", 1)
             self.transcript.set_status(
@@ -963,6 +960,7 @@ class StudioWindow(QMainWindow):
                     event.get("name", "tool"),
                     event.get("arguments"),
                     event.get("call_id"),
+                    event.get("timestamp"),
                 )
         if kind == "tool_result" and not self._automation_run:
             self.transcript.set_status("● Thinking")
@@ -977,6 +975,8 @@ class StudioWindow(QMainWindow):
                     bool(event.get("success")),
                     event.get("summary", ""),
                     event.get("call_id"),
+                    event.get("content"),
+                    event.get("timestamp"),
                 )
 
     def on_child_event(self, data):
