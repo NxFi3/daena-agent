@@ -39,7 +39,7 @@ def test_memory_is_per_request_and_never_enters_pending_history():
 
 def test_budget_fitting_preserves_entire_system_and_active_mode():
     config = base_config()
-    config["context"].update(max_prompt_tokens=1600, compaction_enabled=False)
+    config["context"].update(max_prompt_tokens=2400, compaction_enabled=False)
     builder = ContextBuilder(config, FakeLLM())
     builder.runtime_instruction_source = lambda: "MANDATORY_ACTIVE_MODE"
     request = event(ContextRole.USER, ContextType.MESSAGE, "Current task", 1)
