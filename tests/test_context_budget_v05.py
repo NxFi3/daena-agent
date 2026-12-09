@@ -53,7 +53,8 @@ def test_checkpoint_survives_followup_and_covered_receipts_do_not_replay():
     assert checkpoint
     follow = user("Continue", 30)
     messages = build(builder, [*events, follow], follow)
-    assert checkpoint in str(messages)
+    # Compare message content, not repr(): the checkpoint spans several lines.
+    assert any(checkpoint in str(m.get("content")) for m in messages)
     assert messages[-1]["content"] == "Continue"
     assert not any(
         c["id"] == "call-1" for m in messages for c in m.get("tool_calls", [])

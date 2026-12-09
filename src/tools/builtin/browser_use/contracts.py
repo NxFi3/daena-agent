@@ -44,11 +44,14 @@ TARGET = {
     "properties": {
         "ref": {
             "type": "string",
-            "description": "Opaque element reference from the latest observation.",
+            "description": "Opaque element reference from the latest observation. Prefer this over any other selector.",
         },
         "role": {"type": "string"},
         "name": {"type": "string"},
-        "label": {"type": "string"},
+        "label": {
+            "type": "string",
+            "description": "Exact form label, aria-label, or the visible name of a button/link/tab.",
+        },
         "placeholder": {"type": "string"},
         "text": {"type": "string"},
         "css": {"type": "string"},
@@ -80,6 +83,7 @@ SCHEMA = {
             "enum": ["left", "right", "middle"],
             "default": "left",
         },
+        "mouse": {"type": "boolean", "description": "click only: move a real mouse pointer to the element and press it (human-like). Use when a normal click has no effect."},
         "click_count": {"type": "integer", "minimum": 1, "maximum": 2, "default": 1},
         "position": {
             "type": "object",
@@ -172,6 +176,8 @@ def validate(request):
         "save_download": ("download_id", "path"),
         "dialog": ("accept",),
     }
+    if action == "click" and "target" not in request and "coordinate" in request:
+        raise BrowserError("invalid_arguments", "click takes a target (ref from observe, or role/text/css). For pixel coordinates use click_at with a screenshot snapshot_id; custom clickable widgets appear in observe as role 'control'.")
     for key in required.get(action, ()):
         if key not in request:
             raise BrowserError("invalid_arguments", f"{action} requires {key}.")

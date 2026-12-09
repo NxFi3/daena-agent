@@ -7,6 +7,7 @@ import re
 from pathlib import Path
 from typing import Any
 
+from src.context import ledger as action_ledger
 from src.context.compactor import Compactor
 from src.context.contextwindow import ContextWindow
 from src.context.tokenbudget import TokenBudget
@@ -945,9 +946,13 @@ class ContextBuilder:
             )
         )
 
+    # A trimmed chunk keeps at least this much, so every exchange stays visible.
+    MIN_COMPACTION_CHUNK_CHARS = 240
+
     def _serialize_for_compaction(
         self,
         messages: list[dict[str, Any]],
+        max_chars: int | None = None,
     ) -> str:
         if not messages:
             return ""
@@ -960,11 +965,25 @@ class ContextBuilder:
             )
             if message.get("tool_calls"):
                 chunks.append("Tool calls:\n" + self._safe_json(message["tool_calls"]))
+        if max_chars is not None:
+            # Fair share: short messages stay whole and the long ones (usually raw
+            # tool output) shrink to a common cap, keeping their head and tail.
+            # Cutting the middle of the joined text instead erased whole exchanges.
+            separators = 2 * (len(chunks) - 1)
+            cap = action_ledger.fair_cap(
+                [len(chunk) for chunk in chunks], max(0, max_chars - separators)
+            )
+            if cap is not None:
+                cap = max(cap, self.MIN_COMPACTION_CHUNK_CHARS)
+                chunks = [self._head_tail(chunk, cap) for chunk in chunks]
         return "\n\n".join(chunks)
 
-    def _compaction_input(self, text: str) -> str:
+    def _compaction_char_budget(self) -> int:
         max_tokens = max(2048, min(self.tokenbudget.budget, 12000))
-        max_chars = int(max_tokens * self.tokenbudget.chars_per_token * 0.8)
+        return int(max_tokens * self.tokenbudget.chars_per_token * 0.8)
+
+    def _compaction_input(self, text: str) -> str:
+        max_chars = self._compaction_char_budget()
         if len(text) <= max_chars:
             return text
 
@@ -1275,14 +1294,23 @@ class ContextBuilder:
                 )
                 split = min(len(pending) - 1, max(split, missing_end))
             older, recent = pending[:split], pending[split:]
-            source = self._serialize_for_compaction([m for g in older for m in g])
-            if self._history_summary:
-                source = (
+            # The exact ledger is never given to the summarizer to rewrite; only
+            # the model-written narrative is carried forward through it.
+            previous_narrative, previous_ledger = action_ledger.split_summary(
+                self._history_summary
+            )
+            prefix = ""
+            if previous_narrative:
+                prefix = (
                     "Previous historical summary:\n"
-                    + self._history_summary
+                    + previous_narrative
                     + "\nNew historical receipts:\n"
-                    + source
                 )
+            source = prefix + self._serialize_for_compaction(
+                [m for g in older for m in g],
+                max_chars=max(1024, self._compaction_char_budget() - len(prefix)),
+            )
+            receipt_only = False
             target = min(
                 self.compaction_target_tokens, max(128, self.tokenbudget.budget // 5)
             )
@@ -1303,17 +1331,28 @@ class ContextBuilder:
                                 {"tool": message.get("tool_name"), "receipt": parsed}
                             )
                 if receipts:
+                    receipt_only = True
                     compacted = fit_json(
                         {
                             "receipt_only_checkpoint": True,
-                            "prior_summary": self._history_summary,
+                            "prior_summary": previous_narrative,
                             "tool_receipts": receipts,
                         },
                         max(256, int(target * self.tokenbudget.chars_per_token * 0.8)),
                     )
             if compacted:
                 limit = int(target * self.tokenbudget.chars_per_token * 0.8)
-                self._history_summary = self._head_tail(compacted, limit)
+                # Receipt-only checkpoints already hold the receipts themselves.
+                lines = action_ledger.merge(
+                    previous_ledger,
+                    [] if receipt_only else action_ledger.receipt_lines(older),
+                    min(2400, limit // 4),
+                )
+                reserved = len(action_ledger.MARKER) + sum(len(l) + 1 for l in lines)
+                self._history_summary = action_ledger.join_summary(
+                    self._head_tail(compacted, max(limit // 2, limit - reserved)),
+                    lines,
+                )
                 consumed = [g for g in older if not self._is_request(g)]
                 self._covered_groups.update(self._group_key(g) for g in consumed)
                 self._covered_groups.update(
