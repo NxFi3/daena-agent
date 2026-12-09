@@ -31,9 +31,9 @@ class ReadFile(Tool):
     # re-check evidence; the loop still bounds identical observations.
     allow_same_revision_repeat = True
 
-    DEFAULT_MAX_OUTPUT_CHARS = 8_000
-    MAX_OUTPUT_CHARS = 32_000
-    MIN_OUTPUT_CHARS = 512
+    DEFAULT_MAX_OUTPUT_CHARS = 30_000
+    MAX_OUTPUT_CHARS = 50_000
+    MIN_OUTPUT_CHARS = 0
 
     description = (
         "Read a UTF-8 text file. Only use this for a file you know exists; "
@@ -420,9 +420,9 @@ class ReadFile(Tool):
             "source_end_offset": end,
             "requested_end_offset": stop,
             "offset_unit": "unicode_characters",
-            "start_line": min(bisect_right(offsets, start), len(lines))
-            if lines
-            else None,
+            "start_line": (
+                min(bisect_right(offsets, start), len(lines)) if lines else None
+            ),
             "end_line": requested_end if lines else None,
             "returned_end_line": bisect_right(offsets, end - 1) if body else None,
             "lines_requested": max(0, requested_end - first + 1),
