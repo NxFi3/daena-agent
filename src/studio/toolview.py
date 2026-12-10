@@ -256,10 +256,29 @@ def split_markdown(text):
 def is_rtl(text):
     """True for Persian/Arabic/Hebrew paragraphs, even with English terms in them."""
     right = left = 0
-    for char in str(text)[:600]:
+    for char in str(text)[:120]:
         direction = unicodedata.bidirectional(char)
         if direction in ("R", "AL"):
             right += 1
         elif direction == "L":
             left += 1
     return right > 0 and right >= 0.3 * (right + left)
+
+
+def tool_call_text(call):
+    """One tool call as Markdown, so a whole turn can be copied."""
+    running = call["status"] == "running"
+    mark = {"complete": "✓", "failed": "✕", "unfinished": "!", "running": "…"}.get(
+        call["status"], ""
+    )
+    target = tool_target(call["name"], call["arguments"])
+    lines = [f"{mark} {tool_title(call['name'], running)} {target}".strip()]
+    blocks = input_blocks(call["name"], call["arguments"])
+    if not running:
+        blocks += output_blocks(call["name"], call.get("content"), call.get("summary", ""))
+    for label, language, text in blocks:
+        fence = "```"
+        while fence in text:
+            fence += "`"
+        lines.append(f"{label}:\n{fence}{language}\n{text}\n{fence}")
+    return "\n".join(lines)

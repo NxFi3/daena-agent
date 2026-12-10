@@ -84,6 +84,10 @@ def test_reasoning_and_tools_are_inline_disclosures(app):
 
     card.append_reasoning("Thinking about the task")
     assert not card.reasoning_button.isHidden()
+    # Reasoning is visible while it streams and folds away once the answer starts.
+    assert not card.reasoning_body.isHidden()
+    assert "Thinking about the task" in card.reasoning_body.toPlainText()
+    card.append_stream("Answer")
     assert card.reasoning_body.isHidden()
     card._toggle_reasoning()
     assert not card.reasoning_body.isHidden()
@@ -118,3 +122,16 @@ def test_intermediate_agent_text_remains_in_conversation_order(
         assert "Final answer begins." in window.transcript.live.text
     finally:
         window.close()
+
+
+def test_copy_includes_narration_tools_and_answer_in_order(app):
+    card = MessageCard("Daena", "")
+    card.append_reasoning("Plan the change")
+    card.append_stream("Looking at the file.")
+    card.add_tool_call("read_file", {"file_path": "src/a.py"}, "1")
+    card.add_tool_result("read_file", True, "Read a.py", "1", {"content": "x = 1", "path": "src/a.py"})
+    card.set_text("All done.")
+    text = card.copy_text()
+    assert text.index("Plan the change") < text.index("Looking at the file.")
+    assert text.index("Looking at the file.") < text.index("Read a.py")
+    assert text.index("Read a.py") < text.index("x = 1") < text.index("All done.")

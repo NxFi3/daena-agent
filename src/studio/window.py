@@ -6,6 +6,7 @@ from copy import deepcopy
 from html import escape
 import json
 from pathlib import Path
+import time
 from uuid import uuid4, UUID
 
 from PySide6.QtCore import Qt, QTimer
@@ -172,6 +173,9 @@ class StudioWindow(QMainWindow):
         self.automation_journal = []
         self.automation_blueprint = None
         self._closing = False
+        self._after_stop = None
+        self._last_history_open = ("", 0.0)
+        self._history_paths = {}
         self.setWindowTitle(f"Daena Studio {__version__}")
         self.resize(1460, 960)
         self.setMinimumSize(900, 640)
@@ -249,8 +253,8 @@ class StudioWindow(QMainWindow):
         side.addWidget(label)
         self.history = QListWidget()
         self.history.setObjectName("historyList")
-        self.history.itemActivated.connect(self.open_history)
-        self.history.itemClicked.connect(self.open_history)
+        self.history.itemActivated.connect(self._history_clicked)
+        self.history.itemClicked.connect(self._history_clicked)
         self.history.setContextMenuPolicy(Qt.CustomContextMenu)
         self.history.customContextMenuRequested.connect(self.history_menu)
         side.addWidget(self.history, 1)
@@ -1036,7 +1040,8 @@ class StudioWindow(QMainWindow):
                 cursor.movePosition(QTextCursor.End)
                 cursor.insertText(text)
                 widget.setTextCursor(cursor)
-                widget.ensureCursorVisible()
+                if widget.isVisible():
+                    widget.ensureCursorVisible()
                 if self._automation_run:
                     pass
                 elif attr == "pending_text":
@@ -1131,6 +1136,10 @@ class StudioWindow(QMainWindow):
         old.deleteLater()
         if self._closing:
             self.close()
+            return
+        if self._after_stop:
+            callback, self._after_stop = self._after_stop, None
+            QTimer.singleShot(0, callback)
             return
         if self.queued:
             text = self.queued.pop(0)
@@ -1365,6 +1374,9 @@ class StudioWindow(QMainWindow):
             groups = {}
             for path, run in self.store.runs():
                 groups.setdefault(run["session_id"], []).append((path, run))
+            self._history_paths = {
+                sid: [str(path) for path, _ in turns] for sid, turns in groups.items()
+            }
             for turns in groups.values():
                 path, latest = turns[0]
                 title = turns[-1][1]["title"]
@@ -1451,17 +1463,59 @@ class StudioWindow(QMainWindow):
         except Exception as exc:
             self.error(str(exc))
 
-    def open_history(self, item):
-        if self.busy:
-            self.error("Stop the running task before opening another conversation")
+    def _history_clicked(self, item):
+        # One click can raise both itemClicked and itemActivated.
+        path = str(item.data(Qt.UserRole))
+        now = time.monotonic()
+        if path == self._last_history_open[0] and now - self._last_history_open[1] < 0.6:
             return
+        self._last_history_open = (path, now)
+        self.open_history(item)
+
+    def open_history(self, item):
+        path = str(item.data(Qt.UserRole))
+        if self.busy:
+            answer = QMessageBox.question(
+                self,
+                "Open conversation",
+                "Daena is still working.\n\nStop the running task and open this conversation?",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No,
+            )
+            if answer == QMessageBox.Yes:
+                self._after_stop = lambda: self._open_history_path(path)
+                self.stop()
+            return
+        self._open_history_path(path)
+
+    def _turns_for(self, session_id, path):
+        """Oldest-first turns of one conversation, reading only its own files."""
+        paths = self._history_paths.get(session_id)
+        if paths and str(path) in paths:
+            try:
+                return [
+                    json.loads(Path(p).read_text(encoding="utf-8"))
+                    for p in reversed(paths)
+                ]
+            except (OSError, ValueError):
+                pass
+        return [
+            data
+            for _, data in reversed(self.store.runs(limit=None))
+            if data["session_id"] == session_id
+        ]
+
+    def _open_history_path(self, path):
+        self.transcript.setUpdatesEnabled(False)
         try:
-            run = json.loads(Path(item.data(Qt.UserRole)).read_text())
-            turns = [
-                data
-                for _, data in reversed(self.store.runs(limit=None))
-                if data["session_id"] == run["session_id"]
-            ]
+            self._restore_history(path)
+        finally:
+            self.transcript.setUpdatesEnabled(True)
+
+    def _restore_history(self, path):
+        try:
+            run = json.loads(Path(path).read_text())
+            turns = self._turns_for(run["session_id"], path)
             session_id = UUID(run["session_id"])
             original_workspace = Path(run.get("workspace") or self.workspace).resolve()
             if not original_workspace.is_dir():

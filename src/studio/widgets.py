@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from html import escape
 import re
+import time
 
 from PySide6.QtCore import Qt, Signal, QTimer
 from PySide6.QtGui import (
@@ -37,6 +38,7 @@ from src.studio.toolview import (
     is_rtl,
     output_blocks,
     split_markdown,
+    tool_call_text,
     tool_target,
     tool_title,
 )
@@ -98,7 +100,9 @@ class MarkdownBody(QTextBrowser):
         self.document().documentLayout().documentSizeChanged.connect(self.reflow)
         self.setMinimumHeight(20)
 
-    def setMarkdown(self, text):
+    def setMarkdown(self, text, force=False):
+        if not force and getattr(self, "_markdown_text", None) == text:
+            return
         self._markdown_text = text
         super().setMarkdown(text)
         # Qt's Markdown importer does not apply paragraph CSS consistently.
@@ -123,7 +127,7 @@ class MarkdownBody(QTextBrowser):
         self._theme = theme
         self.document().setDefaultStyleSheet(markdown_css(theme))
         if hasattr(self, "_markdown_text"):
-            self.setMarkdown(self._markdown_text)
+            self.setMarkdown(self._markdown_text, force=True)
 
     def _open_link(self, url):
         if url.scheme() in {"https", "http"}:
@@ -242,6 +246,7 @@ class CodeBlock(QFrame):
         self.editor = QPlainTextEdit()
         self.editor.setObjectName("codeEditor")
         self.editor.setReadOnly(True)
+        self.editor.setUndoRedoEnabled(False)
         self.editor.setLineWrapMode(QPlainTextEdit.NoWrap)
         outer.addWidget(self.editor)
         self.highlighter = CodeHighlighter(self.editor.document(), language, theme)
@@ -251,9 +256,17 @@ class CodeBlock(QFrame):
         self.title.setText(self.label or language or "text")
         if code == self.code and language == self.language:
             return
+        previous = self.code
+        grew = language == self.language and bool(previous) and code.startswith(previous)
         self.language, self.code = language, code
         self.highlighter.language = str(language).lower()
-        self.editor.setPlainText(code)
+        if grew:
+            # Streaming: append the new tail instead of re-highlighting everything.
+            cursor = self.editor.textCursor()
+            cursor.movePosition(QTextCursor.End)
+            cursor.insertText(code[len(previous):])
+        else:
+            self.editor.setPlainText(code)
         self.editor.ensurePolished()
         line = QFontMetrics(self.editor.font()).lineSpacing()
         # + room for the margins and a horizontal scrollbar.
@@ -277,12 +290,17 @@ class MessageBody(QWidget):
         super().__init__()
         self._theme = theme
         self.segments = []  # (kind, widget, source)
+        self.source = ""
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Maximum)
         self._layout = QVBoxLayout(self)
         self._layout.setContentsMargins(0, 0, 0, 0)
         self._layout.setSpacing(8)
 
     def setMarkdown(self, text):
+        text = str(text)
+        if text == self.source:
+            return
+        self.source = text
         self._render(split_markdown(text))
 
     def setPlainText(self, text):
@@ -621,14 +639,56 @@ class ToolActivity(QFrame):
         )
 
 
+class ThinkingText(QTextBrowser):
+    """Streaming reasoning text: grows with its content, then scrolls."""
+
+    MAX_HEIGHT = 220
+
+    def __init__(self):
+        super().__init__()
+        self.setObjectName("thinkingText")
+        self.setFrameShape(QFrame.NoFrame)
+        self.setOpenLinks(False)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.document().setDocumentMargin(0)
+        option = self.document().defaultTextOption()
+        option.setTextDirection(Qt.LayoutDirectionAuto)
+        self.document().setDefaultTextOption(option)
+        self.document().documentLayout().documentSizeChanged.connect(self._fit)
+        self.setFixedHeight(28)
+
+    def _fit(self, *args):
+        width = max(80, self.viewport().width())
+        if abs(self.document().textWidth() - width) > 1:
+            self.document().setTextWidth(width)
+        height = max(28, min(self.MAX_HEIGHT, int(self.document().size().height()) + 10))
+        if self.height() != height:
+            self.setFixedHeight(height)
+        bar = self.verticalScrollBar()
+        bar.setValue(bar.maximum())
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._fit()
+
+    def wheelEvent(self, event):
+        if self.verticalScrollBar().maximum() <= 0:
+            event.ignore()
+            return
+        super().wheelEvent(event)
+
+
 class ThinkingBlock(QFrame):
-    """Reasoning for one model step, folded under a quiet header."""
+    """Reasoning for one model step: open while it streams, folded afterwards."""
 
     def __init__(self):
         super().__init__()
         self.setObjectName("thinkingBlock")
         self.expanded = False
         self.text = ""
+        self.title = "Thinking…"
+        self._started = None
+        self._user_toggled = False
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(6)
@@ -638,13 +698,9 @@ class ThinkingBlock(QFrame):
         self.button.setOpenExternalLinks(False)
         self.button.linkActivated.connect(self.toggle)
         outer.addWidget(self.button, alignment=Qt.AlignLeft)
-        self.body = QPlainTextEdit()
-        self.body.setObjectName("thinkingText")
-        self.body.setReadOnly(True)
-        self.body.setMaximumHeight(240)
+        self.body = ThinkingText()
         self.body.hide()
         outer.addWidget(self.body)
-        self.title = "Thinking…"
         self.set_title(self.title)
         self.button.hide()
         self.hide()
@@ -657,12 +713,20 @@ class ThinkingBlock(QFrame):
             f"{escape(title)} &nbsp;{arrow}</a>"
         )
 
-    def toggle(self, *args):
-        self.expanded = not self.expanded
-        self.body.setVisible(self.expanded)
+    def _set_expanded(self, expanded):
+        self.expanded = expanded
+        self.body.setVisible(expanded)
         self.set_title(self.title)
 
+    def toggle(self, *args):
+        self._user_toggled = True
+        self._set_expanded(not self.expanded)
+
     def append(self, text):
+        if self._started is None:
+            self._started = time.monotonic()
+            if not self._user_toggled:
+                self._set_expanded(True)
         self.text = (self.text + text)[-100000:]
         cursor = self.body.textCursor()
         cursor.movePosition(QTextCursor.End)
@@ -671,6 +735,12 @@ class ThinkingBlock(QFrame):
             self.body.setPlainText(self.text)
         self.button.show()
         self.show()
+
+    def finish(self):
+        seconds = 0 if self._started is None else int(time.monotonic() - self._started)
+        self.set_title(f"Thought for {seconds}s" if seconds >= 2 else "Thought process")
+        if not self._user_toggled:
+            self._set_expanded(False)
 
 
 class MessageCard(QFrame):
@@ -683,6 +753,7 @@ class MessageCard(QFrame):
         self.theme = theme
         self._user = user
         self._status_base = ""
+        self._status_text = None
         self._dots = 0
         self._work_finished = False
         self._tools_open = False
@@ -781,7 +852,7 @@ class MessageCard(QFrame):
     def _close_thinking(self):
         if self._thinking_open:
             self._thinking_open = False
-            self.thinking.set_title("Thought process")
+            self.thinking.finish()
 
     def archive_phase(self):
         """Keep completed narration in its original position during streaming."""
@@ -809,9 +880,22 @@ class MessageCard(QFrame):
         self.thinking.deleteLater()
         self._new_thinking()
 
+    def copy_text(self):
+        """Everything in this turn, in the order it happened."""
+        parts = []
+        for index in range(self.work_layout.count()):
+            widget = self.work_layout.itemAt(index).widget()
+            if isinstance(widget, MessageBody):
+                parts.append(widget.source)
+            elif isinstance(widget, ToolActivity):
+                parts.extend(tool_call_text(call) for call in widget.calls)
+            elif isinstance(widget, ThinkingBlock) and widget.text.strip():
+                parts.append("Thinking:\n" + widget.text.strip())
+        parts.append(self.text)
+        return "\n\n".join(part for part in parts if part and part.strip())
+
     def _copy(self, *args):
-        parts = [text for text, _ in self.phases] + [self.text]
-        QApplication.clipboard().setText("\n\n".join(p for p in parts if p.strip()))
+        QApplication.clipboard().setText(self.copy_text())
         self.copy_button.setText("✓  Copied")
         QTimer.singleShot(1500, self, lambda: self.copy_button.setText("⧉  Copy"))
 
@@ -830,7 +914,7 @@ class MessageCard(QFrame):
         font.setPixelSize(15)
         metrics = QFontMetrics(font)
         longest = max(
-            (metrics.horizontalAdvance(line) for line in self.text.split("\n")),
+            (metrics.horizontalAdvance(line) for line in self.text.split("\n")[:200]),
             default=0,
         )
         if "```" in self.text:
@@ -887,7 +971,7 @@ class MessageCard(QFrame):
         self.text += text
         self.body.show()
         if not self._render_timer.isActive():
-            self._render_timer.start(90)
+            self._render_timer.start(min(450, 80 + len(self.text) // 12))
 
     def _render_stream_markdown(self):
         self.body.setMarkdown(self.text)
@@ -908,6 +992,9 @@ class MessageCard(QFrame):
         self.work.show()
 
     def set_status(self, text):
+        if text == self._status_text:
+            return
+        self._status_text = text
         working = str(text).startswith("●")
         self._status_base = str(text).lstrip("● ").rstrip(".… ") if working else ""
         show_outcome = bool(text) and str(text).lower() not in {"completed", "complete"}
@@ -973,6 +1060,10 @@ class ConversationView(QScrollArea):
         self.cards = []
         self.live = None
         self._follow = True
+        self._scroll_pending = False
+        self._fit_timer = QTimer(self)
+        self._fit_timer.setSingleShot(True)
+        self._fit_timer.timeout.connect(self._refit_bubbles)
         self.verticalScrollBar().valueChanged.connect(self._track_scroll)
         self.verticalScrollBar().rangeChanged.connect(lambda *_: self.scroll_to_end())
         self.jump_button = QToolButton(self)
@@ -986,6 +1077,12 @@ class ConversationView(QScrollArea):
 
     def _bubble_limit(self):
         return max(260, min(600, int(self.viewport().width() * 0.75)))
+
+    def _refit_bubbles(self):
+        limit = self._bubble_limit()
+        for card in self.cards:
+            if card.objectName() == "userMessage":
+                card.fit_width(limit)
 
     def _jump_to_end(self):
         self._follow = True
@@ -1055,9 +1152,8 @@ class ConversationView(QScrollArea):
             self.layout.setContentsMargins(margin, 20, margin, 36)
         if hasattr(self, "jump_button"):
             self.jump_button.move((self.width() - 34) // 2, self.height() - 46)
-        for card in getattr(self, "cards", []):
-            if card.objectName() == "userMessage":
-                card.fit_width(self._bubble_limit())
+        if hasattr(self, "_fit_timer"):
+            self._fit_timer.start(60)
         if hasattr(self, "welcome_hero"):
             self.welcome_hero.setFixedWidth(
                 max(300, min(600, self.viewport().width() - 76))
@@ -1080,13 +1176,15 @@ class ConversationView(QScrollArea):
             self.jump_button.setVisible(not self._follow)
 
     def scroll_to_end(self):
+        if self._follow and not self._scroll_pending:
+            self._scroll_pending = True
+            QTimer.singleShot(0, self._do_scroll)
+
+    def _do_scroll(self):
+        self._scroll_pending = False
         if self._follow:
-            QTimer.singleShot(
-                0,
-                lambda: self.verticalScrollBar().setValue(
-                    self.verticalScrollBar().maximum()
-                ),
-            )
+            bar = self.verticalScrollBar()
+            bar.setValue(bar.maximum())
 
     def add_message(self, speaker, text):
         self._follow = True

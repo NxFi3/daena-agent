@@ -169,13 +169,21 @@ QLabel#toolIcon[state="failed"],QLabel#toolIcon[state="unfinished"] {color:$dang
 QLabel#toolTitle {color:$text;font-size:13px;font-weight:600;}
 QLabel#toolTarget {color:$muted;font-family:'JetBrains Mono','Cascadia Code',monospace;font-size:12px;}
 QLabel#toolMeta {color:$dim;font-size:12px;}
-QPlainTextEdit#thinkingText {background:transparent;border:0;border-left:2px solid $border;border-radius:0;color:$muted;font-size:13px;padding:2px 10px;}
+QFrame#assistantMessage QTextBrowser#thinkingText {background:transparent;border:0;border-left:2px solid $border;border-radius:0;color:$muted;font-size:13px;padding:2px 10px;}
 QFrame#codeBlock {background:$code;border:1px solid $border;border-radius:10px;}
 QLabel#codeLanguage {color:$dim;font-size:11px;}
 QToolButton#codeCopy {background:transparent;border:0;color:$dim;font-size:11px;padding:3px 8px;}
 QToolButton#codeCopy:hover {background:$hover;color:$text;}
 QPlainTextEdit#codeEditor {background:transparent;border:0;border-radius:0;color:$code_text;padding:2px 8px;font-family:'JetBrains Mono','Cascadia Code',monospace;font-size:12px;}
 QToolButton#jumpLatest {background:$surface;border:1px solid $border;border-radius:17px;font-size:16px;padding:0;}
+QFrame#card {background:$surface;border:1px solid $border;border-radius:16px;}
+QFrame#card QLabel {background:transparent;color:$muted;}
+QFrame#card QLabel#fieldLabel {color:$muted;font-size:12px;font-weight:600;padding-top:6px;}
+QFrame#card QLineEdit,QFrame#card QPlainTextEdit,QFrame#card QComboBox,QFrame#card QSpinBox,QFrame#card QDoubleSpinBox,QFrame#card QListWidget {background:$bg;}
+QListWidget#settingsNav {background:transparent;border:0;padding:0;outline:none;}
+QListWidget#settingsNav::item {color:$muted;font-size:13px;padding:10px 12px;margin:1px 0;border-radius:10px;}
+QListWidget#settingsNav::item:selected {background:$selected;color:$text;}
+QListWidget#settingsNav::item:hover:!selected {background:$hover;}
 QLabel#welcomeSymbol {font-size:38px;font-weight:600;color:$text;}
 QLabel#welcomeTitle {font-size:30px;font-weight:600;color:$text;padding:4px 0 10px;}
 QPushButton#suggestion {text-align:left;background:transparent;border:1px solid $border;border-radius:18px;padding:12px 16px;color:$muted;font-size:13px;font-weight:500;}
