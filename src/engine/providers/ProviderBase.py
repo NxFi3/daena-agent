@@ -16,6 +16,9 @@ class ProviderBase(ABC):
     name: ClassVar[str] = ""
     defaultModel: ClassVar[str] = ""
     defaultConfig: dict
+    studio_output_token_key: ClassVar[str] = "max_tokens"
+    studio_native_context: ClassVar[bool] = False
+    studio_api_key_env: ClassVar[str] = ""
 
     @abstractmethod
     def generate(self, call: LLMInput) -> LLMResult:

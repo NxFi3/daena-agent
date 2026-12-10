@@ -23,6 +23,9 @@ from src.models.LLMResult import LLMResult
 class GeminiProvider(ProviderBase):
     name = "gemini"
     defaultModel = "gemini-2.5-flash"
+    studio_output_token_key = "max_output_tokens"
+    studio_native_context = False
+    studio_api_key_env = "GEMINI_API_KEY"
     defaultConfig: ClassVar[dict] = {"temperature": 0.3}
 
     @staticmethod

@@ -486,7 +486,7 @@ class StudioWindow(QMainWindow):
         manual.setEnabled(not self.busy)
         manual.triggered.connect(self._prompt_model)
         providers = menu.addMenu("Provider")
-        for name in ("ollama", "openrouter", "gemini"):
+        for name in provider_names():
             action = providers.addAction(name.title())
             action.setCheckable(True)
             action.setChecked(name == provider)

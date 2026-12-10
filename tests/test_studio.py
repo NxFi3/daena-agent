@@ -369,3 +369,27 @@ def test_streamed_phases_remain_ordered_and_restore_from_history(window):
     restored = window.transcript.cards[-1]
     assert [text for text, _ in restored.phases] == ["Opening the browser."]
     assert restored.text == "The form is ready."
+
+
+def test_studio_provider_choices_and_profiles_are_registry_discovered(window):
+    from src.studio.provider_catalog import provider_names, provider_defaults
+
+    discovered = provider_names()
+    execution_choices = [
+        window.execution.provider.itemText(i)
+        for i in range(window.execution.provider.count())
+    ]
+    settings_choices = [
+        window.settings.provider.itemText(i)
+        for i in range(window.settings.provider.count())
+    ]
+    assert set(execution_choices) == set(discovered)
+    assert set(settings_choices) == set(discovered)
+    assert "groq" in discovered
+
+    window.execution.provider.setCurrentText("groq")
+    assert window.config["llm"]["provider"] == "groq"
+    assert window.config["llm"]["provider_config"]["model_name"] == provider_defaults(
+        "groq"
+    )["model_name"]
+    assert validate_config(window.config)["llm"]["provider"] == "groq"

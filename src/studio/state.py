@@ -39,8 +39,12 @@ def validate_config(value):
         if section in value and not isinstance(value[section], dict):
             raise ValueError(f"{section} must be an object")
     llm = value.get("llm", {})
-    if llm.get("provider", "ollama") not in {"ollama", "openrouter", "gemini"}:
-        raise ValueError("Choose ollama, openrouter, or gemini")
+    from src.studio.provider_catalog import provider_names
+
+    available = provider_names()
+    selected = llm.get("provider", "ollama")
+    if selected not in available:
+        raise ValueError(f"Provider {selected!r} is unavailable. Discovered: {available}")
     if not isinstance(llm.get("provider_config", {}), dict):
         raise ValueError("provider_config must be an object")
     provider = llm.get("provider_config", {})
