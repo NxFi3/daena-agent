@@ -56,3 +56,13 @@ def test_tool_call_text_survives_fences_inside_output():
         "summary": "",
     }
     assert "````" in tool_call_text(call)
+
+
+def test_normalize_reasoning_joins_wrapped_lines():
+    from src.studio.toolview import normalize_reasoning
+
+    shown, held = normalize_reasoning("", "Let\n")
+    assert (shown, held) == ("Let", "\n")
+    shown, held = normalize_reasoning(held, "me do\n\nNext")
+    assert shown == " me do\n\nNext"
+    assert held == ""

@@ -135,3 +135,19 @@ def test_copy_includes_narration_tools_and_answer_in_order(app):
     assert text.index("Plan the change") < text.index("Looking at the file.")
     assert text.index("Looking at the file.") < text.index("Read a.py")
     assert text.index("Read a.py") < text.index("x = 1") < text.index("All done.")
+
+
+def test_stray_newline_does_not_split_thinking(app):
+    from src.studio.widgets import ThinkingBlock
+
+    card = MessageCard("Daena")
+    card.append_reasoning("Let me")
+    card.append_stream("\n")
+    card.append_reasoning(" do that.")
+    blocks = [
+        card.work_layout.itemAt(i).widget()
+        for i in range(card.work_layout.count())
+        if isinstance(card.work_layout.itemAt(i).widget(), ThinkingBlock)
+    ]
+    assert len(blocks) == 1
+    assert blocks[0].text == "Let me do that."

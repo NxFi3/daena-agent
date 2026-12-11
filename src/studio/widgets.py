@@ -36,6 +36,7 @@ from src.studio.toolview import (
     group_summary,
     input_blocks,
     is_rtl,
+    normalize_reasoning,
     output_blocks,
     split_markdown,
     tool_call_text,
@@ -689,6 +690,7 @@ class ThinkingBlock(QFrame):
         self.title = "Thinking…"
         self._started = None
         self._user_toggled = False
+        self._held = ""
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(6)
@@ -722,7 +724,16 @@ class ThinkingBlock(QFrame):
         self._user_toggled = True
         self._set_expanded(not self.expanded)
 
+    def begin(self):
+        """Resume streaming into this block after a short interruption."""
+        self.set_title("Thinking…")
+        if not self._user_toggled:
+            self._set_expanded(True)
+
     def append(self, text):
+        text, self._held = normalize_reasoning(self._held, text)
+        if not text:
+            return
         if self._started is None:
             self._started = time.monotonic()
             if not self._user_toggled:
@@ -737,6 +748,7 @@ class ThinkingBlock(QFrame):
         self.show()
 
     def finish(self):
+        self._held = ""
         seconds = 0 if self._started is None else int(time.monotonic() - self._started)
         self.set_title(f"Thought for {seconds}s" if seconds >= 2 else "Thought process")
         if not self._user_toggled:
@@ -758,6 +770,7 @@ class MessageCard(QFrame):
         self._work_finished = False
         self._tools_open = False
         self._thinking_open = False
+        self._resumable = False
         self.setObjectName("userMessage" if user else "assistantMessage")
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Maximum)
         layout = QVBoxLayout(self)
@@ -853,11 +866,13 @@ class MessageCard(QFrame):
         if self._thinking_open:
             self._thinking_open = False
             self.thinking.finish()
+            self._resumable = not self.text.strip()
 
     def archive_phase(self):
         """Keep completed narration in its original position during streaming."""
         self._render_timer.stop()
         self._close_thinking()
+        self._resumable = False
         if not self.text.strip():
             return
         phase = MessageBody(self.theme)
@@ -871,6 +886,7 @@ class MessageCard(QFrame):
     def discard_attempt(self):
         """Drop the partial prose and reasoning of a generation being retried."""
         self.set_text("")
+        self._resumable = False
         if not self._thinking_open:
             return
         self._thinking_open = False
@@ -964,7 +980,10 @@ class MessageCard(QFrame):
         self.body.reflow()
 
     def append_stream(self, text):
+        if not text.strip() and not self.text.strip():
+            return  # stray newline between reasoning chunks must not split it
         self._close_thinking()
+        self._resumable = False
         if self._tools_open:
             self.tools.settle()
             self._tools_open = False
@@ -979,7 +998,10 @@ class MessageCard(QFrame):
 
     def append_reasoning(self, text):
         if not self._thinking_open:
-            if self.thinking.text:
+            if self.thinking.text and self._resumable:
+                self._move_to_end(self.thinking)
+                self.thinking.begin()
+            elif self.thinking.text:
                 self._new_thinking()
             else:
                 self._move_to_end(self.thinking)

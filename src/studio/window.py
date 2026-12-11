@@ -891,8 +891,12 @@ class StudioWindow(QMainWindow):
         elif kind == "thinking_delta" and not self._automation_run:
             self.transcript.set_status("● Thinking")
         if kind == "content_delta":
+            if self.pending_thought:
+                self.flush_stream()
             self.pending_text += event.get("text", "")
         elif kind == "thinking_delta":
+            if self.pending_text:
+                self.flush_stream()
             self.pending_thought += event.get("text", "")
         elif kind == "context":
             used, budget = event.get("estimated_tokens", 0), event.get("budget", 1)

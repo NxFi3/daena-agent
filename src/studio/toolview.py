@@ -282,3 +282,17 @@ def tool_call_text(call):
             fence += "`"
         lines.append(f"{label}:\n{fence}{language}\n{text}\n{fence}")
     return "\n".join(lines)
+
+
+def normalize_reasoning(held, delta):
+    """Join streamed reasoning tokens: single newlines become spaces.
+
+    Returns (text_to_show, held). Trailing newlines are held back until the
+    next token shows whether they are a paragraph break or a stray wrap.
+    """
+    text = held + delta
+    stripped = text.rstrip("\n")
+    held = text[len(stripped):]
+    if len(held) >= 2:
+        stripped, held = stripped + "\n\n", ""
+    return re.sub(r"(?<!\n)\n(?!\n)", " ", stripped), held
