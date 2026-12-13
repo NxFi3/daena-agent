@@ -15,6 +15,7 @@ from PySide6.QtGui import (
     QColor,
     QDesktopServices,
     QFontMetrics,
+    QTextOption,
 )
 from PySide6.QtWidgets import (
     QApplication,
@@ -57,10 +58,41 @@ class Composer(QPlainTextEdit):
         self._composing = False
         self.setObjectName("composer")
         self.setPlaceholderText("Message Daena")
-        self.setMinimumHeight(56)
-        self.setMaximumHeight(168)
-        self.setFixedHeight(56)
-        self.document().documentLayout().documentSizeChanged.connect(self._resize)
+        self.MIN_HEIGHT = 56
+        self.MAX_HEIGHT = 176
+        self.setMinimumHeight(self.MIN_HEIGHT)
+        self.setMaximumHeight(self.MAX_HEIGHT)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.setLineWrapMode(QPlainTextEdit.WidgetWidth)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self._height_timer = QTimer(self)
+        self._height_timer.setSingleShot(True)
+        self._height_timer.timeout.connect(self._apply_auto_height)
+        # Qt's auto bidi resolver handles mixed Persian/English runs; the
+        # widget alignment follows the first strong script for a natural caret.
+        option = self.document().defaultTextOption()
+        option.setTextDirection(Qt.LayoutDirectionAuto)
+        self.document().setDefaultTextOption(option)
+        self.textChanged.connect(self._update_direction)
+        self.textChanged.connect(self._schedule_auto_height)
+        self._update_direction()
+        self.document().documentLayout().documentSizeChanged.connect(
+            self._schedule_auto_height
+        )
+        self._schedule_auto_height()
+
+    def _update_direction(self):
+        text = self.toPlainText()
+        rtl = is_rtl(text)
+        # Keep the editor widget itself LTR. Changing QWidget layoutDirection
+        # while typing mirrors Qt's internal viewport/IME handling and can make
+        # the caret, selection and input-method commits jump in mixed-script text.
+        # Paragraph direction and alignment belong to QTextDocument instead.
+        self.setLayoutDirection(Qt.LeftToRight)
+        option = self.document().defaultTextOption()
+        option.setAlignment(Qt.AlignRight if rtl else Qt.AlignLeft)
+        option.setTextDirection(Qt.LayoutDirectionAuto)
+        self.document().setDefaultTextOption(option)
 
     def inputMethodEvent(self, event):
         self._composing = bool(event.preeditString())
@@ -102,11 +134,33 @@ class Composer(QPlainTextEdit):
                 return
         super().keyPressEvent(event)
 
-    def _resize(self, *args):
-        # QTextDocument.size() is already measured in pixels. Multiplying it by
-        # lineSpacing kept the composer permanently at its maximum height.
-        height = int(self.document().size().height()) + 19
-        self.setFixedHeight(max(56, min(168, height)))
+    def _schedule_auto_height(self, *args):
+        if not self._height_timer.isActive():
+            self._height_timer.start(0)
+
+    def _apply_auto_height(self):
+        # QTextDocument reports the wrapped visual height in pixels. The
+        # composer expands to fit it, then uses its own vertical scrollbar.
+        # QPlainTextEdit exposes only the visible page height through
+        # documentSize(); wrapped visual lines are on each QTextBlock layout.
+        visual_lines = 0
+        block = self.document().begin()
+        while block.isValid():
+            visual_lines += max(1, block.layout().lineCount())
+            block = block.next()
+        frame = self.frameWidth() * 2
+        margins = self.contentsMargins()
+        desired = int(
+            visual_lines * self.fontMetrics().lineSpacing()
+            + frame + margins.top() + margins.bottom() + 14
+        )
+        height = max(self.MIN_HEIGHT, min(self.MAX_HEIGHT, desired))
+        if self.height() != height:
+            self.setFixedHeight(height)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._schedule_auto_height()
 
 
 class MarkdownBody(QTextBrowser):
@@ -118,11 +172,15 @@ class MarkdownBody(QTextBrowser):
         self.setFrameShape(QFrame.NoFrame)
         self.setOpenLinks(False)
         self.anchorClicked.connect(self._open_link)
+        self.setWordWrapMode(QTextOption.WrapAtWordBoundaryOrAnywhere)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.document().setDefaultStyleSheet(markdown_css(theme))
         self.document().setDocumentMargin(0)
+        option = self.document().defaultTextOption()
+        option.setTextDirection(Qt.LayoutDirectionAuto)
+        self.document().setDefaultTextOption(option)
         self._resize_timer = QTimer(self)
         self._resize_timer.setSingleShot(True)
         self._resize_timer.timeout.connect(self._apply_reflow)
@@ -145,8 +203,14 @@ class MarkdownBody(QTextBrowser):
             fmt.setLineHeight(145, QTextBlockFormat.ProportionalHeight.value)
             fmt.setTopMargin(12 if fmt.headingLevel() else 2)
             fmt.setBottomMargin(8 if block.next().isValid() else 0)
+            # Align RTL prose to the right while keeping mixed LTR snippets
+            # under Qt's Unicode bidi algorithm (URLs, numbers, code terms).
             if is_rtl(block.text()):
                 fmt.setLayoutDirection(Qt.RightToLeft)
+                fmt.setAlignment(Qt.AlignRight)
+            else:
+                fmt.setLayoutDirection(Qt.LeftToRight)
+                fmt.setAlignment(Qt.AlignLeft)
             cursor.setBlockFormat(fmt)
             block = block.next()
         cursor.endEditBlock()
@@ -337,6 +401,9 @@ class MessageBody(QWidget):
         self._theme = theme
         self.segments = []  # (kind, widget, source)
         self.source = ""
+        self.setObjectName("messageBody")
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setAutoFillBackground(False)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Maximum)
         self._layout = QVBoxLayout(self)
         self._layout.setContentsMargins(0, 0, 0, 0)
@@ -821,6 +888,7 @@ class MessageCard(QFrame):
         self._thinking_open = False
         self._resumable = False
         self.setObjectName("userMessage" if user else "assistantMessage")
+        self.setAttribute(Qt.WA_StyledBackground, True)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Maximum)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(
@@ -978,9 +1046,11 @@ class MessageCard(QFrame):
 
     def fit_width(self, limit):
         """Shrink a user bubble to its longest line."""
+        limit = max(120, int(limit))
+        self.setMaximumWidth(limit)
         self.body.ensurePolished()
         font = self.body.font()
-        font.setPixelSize(15)
+        font.setPixelSize(16)
         metrics = QFontMetrics(font)
         longest = max(
             (metrics.horizontalAdvance(line) for line in self.text.split("\n")[:200]),
@@ -1149,6 +1219,7 @@ class ConversationView(QScrollArea):
 
     def __init__(self, theme="dark"):
         super().__init__()
+        self.setLayoutDirection(Qt.LeftToRight)
         self.theme = theme
         self.setObjectName("conversation")
         self.setWidgetResizable(True)
@@ -1165,6 +1236,9 @@ class ConversationView(QScrollArea):
         self.setWidget(self.container)
         self.cards = []
         self.live = None
+        # Reserve a distinct assistant card for guidance sent during a run.
+        # The active card remains live until the runtime consumes that guidance.
+        self.pending_live = None
         self.base_dir_provider = None
         self._follow = True
         self._scroll_pending = False
@@ -1183,7 +1257,14 @@ class ConversationView(QScrollArea):
         self.jump_button.hide()
 
     def _bubble_limit(self):
-        return max(260, min(600, int(self.viewport().width() * 0.75)))
+        margins = self.layout.contentsMargins()
+        available = max(
+            120,
+            self.viewport().width() - margins.left() - margins.right() - 12,
+        )
+        # Keep the familiar chat bubble proportion on wide screens, but never
+        # exceed the real content width on compact windows or HiDPI layouts.
+        return max(120, min(1040, int(available * 0.78), available))
 
     def _refit_bubbles(self):
         limit = self._bubble_limit()
@@ -1255,7 +1336,11 @@ class ConversationView(QScrollArea):
     def resizeEvent(self, event):
         super().resizeEvent(event)
         if hasattr(self, "layout"):
-            margin = max(20, (self.viewport().width() - 850) // 2)
+            # Avoid a fixed 850px transcript column on wide screens. That old
+            # rule turned every extra display pixel into empty side margins,
+            # even after the chat shell itself had grown. Use small responsive
+            # gutters instead, capped so large monitors can use their width.
+            margin = min(48, max(20, int(self.viewport().width() * 0.025)))
             self.layout.setContentsMargins(margin, 20, margin, 36)
         if hasattr(self, "jump_button"):
             self.jump_button.move((self.width() - 34) // 2, self.height() - 46)
@@ -1307,10 +1392,15 @@ class ConversationView(QScrollArea):
         if attachments:
             card.add_attachments(attachments)
         if card.objectName() == "userMessage":
+            card.setMinimumWidth(0)
             card.fit_width(self._bubble_limit())
         row = QWidget()
         row.setObjectName("messageRow")
+        row.setLayoutDirection(Qt.LeftToRight)
+        row.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Maximum)
+        row.setMinimumWidth(0)
         line = QHBoxLayout(row)
+        line.setDirection(QHBoxLayout.LeftToRight)
         line.setContentsMargins(0, 0, 0, 0)
         line.setSpacing(14)
         if card.objectName() == "userMessage":
@@ -1320,12 +1410,95 @@ class ConversationView(QScrollArea):
             line.addWidget(card, 1)
         self.layout.insertWidget(self.layout.count() - 1, row)
         self.cards.append(card)
+        # The transcript is live while messages are appended. Explicitly show
+        # the new row so a previously hidden welcome/empty state cannot leave
+        # the first submitted user bubble hidden until another layout pass.
+        row.show()
+        card.show()
         self.scroll_to_end()
         return card
 
     def begin_turn(self):
         self.live = self.add_message("Daena", "")
         self.live.set_status("● Working")
+        return self.live
+
+    def reserve_reply(self, status="● Waiting for previous task"):
+        """Create a visible assistant reply card before its turn starts."""
+        card = self.add_message("Daena", "")
+        card.set_status(status)
+        return card
+
+    def activate_reserved_reply(self, card, previous_status=None):
+        """Activate a previously displayed reply card without duplicating it."""
+        if self.live is not None:
+            if previous_status:
+                self.live.set_status(previous_status)
+            self.live.finish_work()
+        self.live = card
+        if self.live is None:
+            return self.begin_turn()
+        self.live.set_status("● Working")
+        self.scroll_to_end()
+        return self.live
+
+    def prepare_steering_turn(self):
+        """Show a pending assistant card immediately after a steering message.
+
+        The current card remains live while an in-flight model/tool operation
+        finishes. Once the runtime confirms that it consumed the guidance, the
+        pending card is promoted to the active response. Repeated messages move
+        the same pending card below the newest user message.
+        """
+        if self.pending_live is None:
+            self.pending_live = self.reserve_reply("● Waiting for current step")
+        row = self.pending_live.parentWidget()
+        if row is not None:
+            self.layout.removeWidget(row)
+            self.layout.insertWidget(self.layout.count() - 1, row)
+            if self.pending_live in self.cards:
+                self.cards.remove(self.pending_live)
+                self.cards.append(self.pending_live)
+        self.pending_live.set_status("● Waiting for current step")
+        self.scroll_to_end()
+        return self.pending_live
+
+    def continue_after_steering(self):
+        """Close the prior assistant segment and promote its reserved reply card."""
+        card = self.pending_live
+        self.pending_live = None
+        if card is None:
+            if self.live is not None:
+                self.live.set_status("Continued with your instruction")
+                self.live.finish_work()
+                self.live = None
+            return self.begin_turn()
+        return self.activate_reserved_reply(
+            card, previous_status="Continued with your instruction"
+        )
+
+    def promote_pending_after_completion(self):
+        """Start the reserved reply after the previous run completed normally."""
+        card = self.pending_live
+        self.pending_live = None
+        if card is None:
+            return self.begin_turn()
+        return self.activate_reserved_reply(card)
+
+    def discard_reserved_replies(self, cards, status="Cancelled"):
+        """Finish queued reply cards that will not be executed."""
+        for card in cards:
+            if card is not None:
+                card.set_status(status)
+                card.finish_work()
+
+    def discard_pending_turn(self, status="Cancelled"):
+        """Close a reserved reply card when its submitted turn is cancelled."""
+        if self.pending_live is None:
+            return
+        self.pending_live.set_status(status)
+        self.pending_live.finish_work()
+        self.pending_live = None
 
     def append_stream(self, text):
         if self.live is None:
@@ -1363,10 +1536,17 @@ class ConversationView(QScrollArea):
         self.end_turn()
         completed = False
         fallback = None
+        pending_steering = False
         for event in events:
             kind = event.get("type")
             if kind == "user_message":
                 self.add_message("You", event.get("text", ""), event.get("attachments"))
+                pending_steering = pending_steering or bool(event.get("steering"))
+                continue
+            if kind == "steering":
+                if pending_steering:
+                    self.continue_after_steering()
+                    pending_steering = False
                 continue
             if kind == "studio_result":
                 fallback = event.get("text", "")
@@ -1431,6 +1611,7 @@ class ConversationView(QScrollArea):
             row.deleteLater()
         self.cards = []
         self.live = None
+        self.pending_live = None
         self.welcome.show()
 
     def toPlainText(self):

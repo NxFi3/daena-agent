@@ -97,6 +97,215 @@ def test_enter_sends_shift_enter_inserts_a_line_and_ctrl_enter_still_sends(ui):
     assert "Second answer" in ui.transcript.toPlainText()
 
 
+def test_busy_steering_splits_assistant_message_at_consumption(ui):
+    from types import SimpleNamespace
+
+    received = []
+    ui.busy = True
+    ui.worker = SimpleNamespace(blueprint=None)
+    ui.agent = SimpleNamespace(steer=received.append)
+    ui.transcript.begin_turn()
+    previous = ui.transcript.live
+    ui.transcript.append_stream("Work already in progress")
+    ui.pending_text = " · buffered before steering"
+    ui.input.setPlainText("Change direction and inspect the tests")
+
+    ui.send()
+
+    assert received == ["Change direction and inspect the tests"]
+    assert previous.text == "Work already in progress · buffered before steering"
+    assert ui.transcript.cards[-2].objectName() == "userMessage"
+    assert ui.transcript.cards[-2].text == "Change direction and inspect the tests"
+    pending = ui.transcript.cards[-1]
+    assert pending.objectName() == "assistantMessage"
+    assert pending is ui.transcript.pending_live
+    assert ui.transcript.live is previous
+    assert pending._status_text == "● Waiting for current step"
+    assert ui._steering_ui_pending
+    # The test drives the worker event directly; keep fixture teardown idle.
+    ui.busy = False
+    ui.worker = None
+
+    ui.on_event({"type": "steering", "text": "Change direction and inspect the tests"})
+    assert not ui._steering_ui_pending
+    assert ui.transcript.cards[-3] is previous
+    assert ui.transcript.cards[-1] is pending
+    assert ui.transcript.live is pending
+    assert ui.transcript.pending_live is None
+    assert previous._work_finished
+    assert previous._status_text == "Continued with your instruction"
+
+    ui.pending_text = "New response after steering"
+    ui.flush_stream()
+    assert ui.transcript.cards[-1].text == "New response after steering"
+    ui.agent = None
+
+
+def test_pending_assistant_card_stays_below_all_unconsumed_guidance(ui):
+    from types import SimpleNamespace
+
+    received = []
+    ui.busy = True
+    ui.worker = SimpleNamespace(blueprint=None)
+    ui.agent = SimpleNamespace(steer=received.append)
+    ui.transcript.begin_turn()
+    previous = ui.transcript.live
+    ui.transcript.append_stream("Current operation")
+
+    ui.input.setPlainText("First instruction")
+    ui.send()
+    pending = ui.transcript.pending_live
+    assert pending is ui.transcript.cards[-1]
+
+    ui.input.setPlainText("Second instruction")
+    ui.send()
+    assert received == ["First instruction", "Second instruction"]
+    assert ui.transcript.cards[-4] is previous
+    assert ui.transcript.cards[-3].text == "First instruction"
+    assert ui.transcript.cards[-2].text == "Second instruction"
+    assert ui.transcript.cards[-1] is pending
+    assert pending is ui.transcript.pending_live
+    assert ui.transcript.cards[-1].objectName() == "assistantMessage"
+
+    ui.busy = False
+    ui.worker = None
+    ui.on_event({"type": "steering", "text": "First instruction"})
+    assert ui.transcript.live is pending
+    assert ui.transcript.cards[-1] is pending
+    ui.agent = None
+
+
+def test_unconsumed_steering_becomes_a_real_followup_turn(ui):
+    from threading import Event
+
+    started = Event()
+    release = Event()
+    calls = []
+
+    class FinishingModel:
+        model = None
+
+        def generate(self, messages, on_event=None, **kwargs):
+            calls.append(messages)
+            if len(calls) == 1:
+                started.set()
+                assert release.wait(5)
+                return LLMResult("First task completed", {}, [], None, 1)
+            return LLMResult("Follow-up answer", {}, [], None, 1)
+
+    ui.agent_factory = lambda config: Agent(config, llm=FinishingModel())
+    ui.input.setPlainText("Initial task")
+    ui.send()
+    wait_until(lambda: started.is_set() and ui.busy)
+
+    ui.input.setPlainText("Follow-up submitted near completion")
+    ui.send()
+    assert ui.transcript.cards[-2].text == "Follow-up submitted near completion"
+    pending = ui.transcript.pending_live
+    assert pending is ui.transcript.cards[-1]
+
+    release.set()
+    wait_until(lambda: len(calls) >= 2 and not ui.busy)
+
+    assert [card.objectName() for card in ui.transcript.cards] == [
+        "userMessage",
+        "assistantMessage",
+        "userMessage",
+        "assistantMessage",
+    ]
+    assert ui.transcript.cards[1].text == "First task completed"
+    assert ui.transcript.cards[1]._status_text == "Completed"
+    assert ui.transcript.cards[2].text == "Follow-up submitted near completion"
+    archived_messages = [
+        event
+        for _, run in ui.store.runs(limit=None)
+        if run.get("session_id") == str(ui.session_id)
+        for event in run.get("events", [])
+        if event.get("type") == "user_message"
+        and event.get("text") == "Follow-up submitted near completion"
+    ]
+    assert len(archived_messages) == 1
+    assert ui.transcript.cards[3] is pending
+    assert ui.transcript.cards[3].text == "Follow-up answer"
+    assert ui.transcript.pending_live is None
+
+
+def test_queued_message_reuses_its_reserved_reply_card(ui):
+    from threading import Event
+
+    started = Event()
+    release = Event()
+    calls = []
+
+    class QueuedModel:
+        model = None
+
+        def generate(self, messages, on_event=None, **kwargs):
+            calls.append(messages)
+            if len(calls) == 1:
+                started.set()
+                assert release.wait(5)
+                return LLMResult("Initial response", {}, [], None, 1)
+            return LLMResult("Queued response", {}, [], None, 1)
+
+    ui.agent_factory = lambda config: Agent(config, llm=QueuedModel())
+    ui.busy_mode.setCurrentIndex(1)
+    ui.input.setPlainText("Initial task")
+    ui.send()
+    wait_until(lambda: started.is_set() and ui.busy)
+
+    ui.input.setPlainText("Queued follow-up")
+    ui.send()
+    assert ui.queued == ["Queued follow-up"]
+    assert ui.transcript.cards[-2].text == "Queued follow-up"
+    reply_card = ui.transcript.cards[-1]
+    assert reply_card is ui._queued_reply_cards[0]
+    assert reply_card._status_text == "● Waiting in queue"
+
+    release.set()
+    wait_until(lambda: len(calls) >= 2 and not ui.busy)
+
+    assert [card.objectName() for card in ui.transcript.cards] == [
+        "userMessage",
+        "assistantMessage",
+        "userMessage",
+        "assistantMessage",
+    ]
+    assert ui.transcript.cards[1].text == "Initial response"
+    assert ui.transcript.cards[2].text == "Queued follow-up"
+    assert ui.transcript.cards[3] is reply_card
+    assert ui.transcript.cards[3].text == "Queued response"
+    assert not ui.queued and not ui._queued_reply_cards
+
+
+def test_steering_message_boundaries_survive_history_restore(ui):
+    events = [
+        {"type": "user_message", "text": "Start the task"},
+        {"type": "generation_start"},
+        {"type": "content_delta", "text": "Initial progress"},
+        {
+            "type": "user_message",
+            "text": "Change direction",
+            "steering": True,
+        },
+        {"type": "content_delta", "text": " · finishing the current operation"},
+        {"type": "steering", "text": "Change direction"},
+        {"type": "content_delta", "text": "New direction response"},
+        {"type": "final_response", "text": "New direction response"},
+    ]
+
+    ui.transcript.restore_turn(events)
+    assert [card.objectName() for card in ui.transcript.cards] == [
+        "userMessage",
+        "assistantMessage",
+        "userMessage",
+        "assistantMessage",
+    ]
+    assert ui.transcript.cards[1].text == "Initial progress · finishing the current operation"
+    assert ui.transcript.cards[3].text == "New direction response"
+    assert ui.transcript.cards[1]._status_text == "Continued with your instruction"
+
+
 def test_composer_respects_ime_preedit(app):
     composer = Composer()
     calls = []
@@ -529,3 +738,127 @@ def test_streaming_updates_a_single_message_and_restores_full_conversation(ui):
         and "Followup request" in text
         and text.count("A complete answer") == 2
     )
+
+
+
+def test_plus_menu_has_one_flat_searchable_tools_list(ui):
+    from PySide6.QtWidgets import QToolButton, QWidgetAction
+
+    ui.config.setdefault("mcp", {})["servers"] = {
+        "local_docs": {
+            "enabled": True,
+            "description": "Workspace documentation server",
+        }
+    }
+    allowed = set(ui.config["security"]["allowed_tools"])
+    allowed.add("mcp_local_docs_*")
+    ui.config["security"]["allowed_tools"] = sorted(allowed)
+    ui._tool_catalog_cache = None
+
+    ui._populate_add_menu()
+    assert ui.tools_shortcut.popupMode() == QToolButton.InstantPopup
+    top = {action.text(): action for action in ui.add_menu.actions()}
+    assert "Photos and files" in top
+    assert "All tools" in top
+    assert "Plugins and integrations" not in top
+
+    file_actions = {a.text() for a in top["Photos and files"].menu().actions()}
+    assert "Add photos…" in file_actions and "Add files…" in file_actions
+
+    tools_menu = top["All tools"].menu()
+    actions = [a for a in tools_menu.actions() if a.isCheckable()]
+    browser = next(a for a in actions if a.data() == "browser_use")
+    integration = next(a for a in actions if a.data() == "mcp_local_docs_*")
+    assert browser.text().startswith("Control browser tabs and forms")
+    assert integration.text().startswith("Integration · local_docs")
+    assert all(a.menu() is None for a in actions)
+
+    browser.trigger()
+    integration.trigger()
+    assert "browser_use" in ui.selected_tools
+    assert "mcp_local_docs_*" in ui.selected_tools
+    assert ui.tools_shortcut.text() == "＋ 2"
+
+    # The search control filters one list; it doesn't split tools into groups.
+    search_action = next(
+        a for a in tools_menu.actions() if isinstance(a, QWidgetAction)
+    )
+    search = search_action.defaultWidget()
+    search.setText("browser")
+    assert browser.isVisible()
+    assert not integration.isVisible()
+
+
+def test_at_opens_live_tool_suggestions_and_accepts_a_tool(ui):
+    ui.input.setFocus()
+    QTest.keyClicks(ui.input, "@browser")
+    QApplication.processEvents()
+    assert ui.tool_suggestion_popup.isVisible()
+    assert ui.tool_suggestion_list.count() == 1
+    assert ui.tool_suggestion_list.item(0).data(Qt.UserRole) == "browser_use"
+    # Keyboard navigation works without moving focus out of the composer.
+    QTest.keyClick(ui.input, Qt.Key_Down)
+    QTest.keyClick(ui.input, Qt.Key_Return)
+    assert ui.input.toPlainText() == "@browser_use "
+    assert not ui.tool_suggestion_popup.isVisible()
+    assert "browser_use" in ui._mentioned_tools
+    assert ui.tools_shortcut.text() == "＋ 1"
+
+
+def test_browser_mention_flows_from_composer_to_agent_without_tool_search(ui):
+    class Capture:
+        model = None
+
+        def __init__(self):
+            self.tool_names = []
+
+        def generate(self, messages, tools=None, **kwargs):
+            self.tool_names = [item["function"]["name"] for item in (tools or [])]
+            from src.models.LLMResult import LLMResult
+            return LLMResult("Browser tool was selected directly.", {}, [], None, 1)
+
+    model = Capture()
+    ui.agent_factory = lambda config: Agent(config, llm=model)
+    ui.input.setPlainText("@browser use open https://example.com")
+    assert ui._mentioned_tools == ["browser_use"]
+    assert ui.tools_shortcut.text() == "＋ 1"
+    ui.send()
+    wait_until(lambda: not ui.busy)
+    assert "browser_use" in model.tool_names
+    assert "tool_search" not in model.tool_names
+    assert "open https://example.com" in ui.transcript.toPlainText()
+    assert "@browser" not in ui.transcript.toPlainText()
+
+
+
+def test_network_disabled_integrations_cannot_be_selected_with_mentions(ui):
+    ui.config.setdefault("security", {})["allow_network_tools"] = False
+    allowed = set(ui.config["security"]["allowed_tools"])
+    allowed.add("mcp_local_docs_*")
+    ui.config["security"]["allowed_tools"] = sorted(allowed)
+    ui.config.setdefault("mcp", {})["servers"] = {
+        "local_docs": {"enabled": True}
+    }
+    ui._tool_catalog_cache = None
+    ui._tool_mention_aliases = {}
+    ui.input.setFocus()
+    QTest.keyClicks(ui.input, "@local_docs")
+    assert "mcp_local_docs_*" not in ui._mentioned_tools
+    assert not ui.tool_suggestion_popup.isVisible()
+
+
+def test_initial_window_geometry_fits_available_screen(qt_app, tmp_path, monkeypatch):
+    from PySide6.QtGui import QGuiApplication
+
+    screen = QGuiApplication.primaryScreen()
+    if screen is None:
+        pytest.skip("No GUI screen is available")
+    available = screen.availableGeometry()
+    ui = StudioWindow(tmp_path)
+    assert ui.width() <= available.width()
+    assert ui.height() <= available.height()
+    # The initial window should use the available display instead of opening
+    # at a fixed desktop size that wastes most of a high-resolution screen.
+    assert ui.width() >= int(available.width() * 0.90)
+    assert ui.height() >= int(available.height() * 0.90)
+    ui.close()

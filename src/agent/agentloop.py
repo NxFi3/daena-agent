@@ -480,9 +480,13 @@ class Loop:
                 chars_per_token=builder.tokenbudget.chars_per_token,
                 required_names=required,
             )
-            if len(reduced) >= len(self.tool_definitions) or not any(
-                item["function"]["name"] == "tool_search" for item in reduced
-            ):
+            missing_search = (
+                self.tool._pinned_tool_names is None
+                and not any(
+                    item["function"]["name"] == "tool_search" for item in reduced
+                )
+            )
+            if len(reduced) >= len(self.tool_definitions) or missing_search:
                 raise
             before = len(self.tool_definitions)
             self.tool_definitions = reduced

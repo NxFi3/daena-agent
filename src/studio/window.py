@@ -7,12 +7,15 @@ from html import escape
 import json
 import os
 from pathlib import Path
+import re
 import sys
 import time
 from uuid import uuid4, UUID
 
-from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QKeySequence, QShortcut, QDesktopServices, QTextCursor
+from PySide6.QtCore import Qt, QTimer, QEvent, QPoint
+from PySide6.QtGui import (
+    QKeySequence, QShortcut, QDesktopServices, QTextCursor, QGuiApplication
+)
 from PySide6.QtWidgets import (
     QMainWindow,
     QWidget,
@@ -38,6 +41,8 @@ from PySide6.QtWidgets import (
     QInputDialog,
     QMenu,
     QSlider,
+    QSizePolicy,
+    QWidgetAction,
 )
 
 from src import __version__
@@ -51,7 +56,10 @@ from src.studio.settings import SettingsPanel
 from src.studio.automation import AutomationPanel
 from src.studio.worker import RuntimeWorker
 from src.studio.widgets import Composer, ConversationView
-from src.studio.controls import ExecutionBar, ToolScopeDialog
+from src.studio.controls import ExecutionBar, ToolScopeDialog, LABELS
+from src.studio.mentions import extract_tool_mentions
+from src.security.Policy import SecurityPolicy
+from src.tools.ToolRegistry import ToolRegistry
 from src.studio.theme import style_for_theme
 
 
@@ -172,6 +180,7 @@ class StudioWindow(QMainWindow):
         self.agent_factory = agent_factory
         self.pending_text = ""
         self.pending_thought = ""
+        self._steering_ui_pending = False
         self._result = None
         self._automation_result = None
         self._automation_run = False
@@ -182,8 +191,31 @@ class StudioWindow(QMainWindow):
         self._last_history_open = ("", 0.0)
         self._history_paths = {}
         self.setWindowTitle(f"Daena Studio {__version__}")
-        self.resize(1460, 960)
-        self.setMinimumSize(900, 640)
+        screen = QGuiApplication.primaryScreen()
+        if screen is not None:
+            available = screen.availableGeometry()
+            # Size the first window relative to the actual usable screen.
+            # A fixed 1460x960 ceiling made Studio occupy barely half of modern
+            # high-resolution displays, even when plenty of space was available.
+            minimum_width = min(640, available.width())
+            minimum_height = min(480, available.height())
+            self.setMinimumSize(minimum_width, minimum_height)
+            initial_width = max(
+                minimum_width,
+                min(available.width(), int(available.width() * 0.96)),
+            )
+            initial_height = max(
+                minimum_height,
+                min(available.height(), int(available.height() * 0.94)),
+            )
+            self.resize(initial_width, initial_height)
+            self.move(
+                available.left() + (available.width() - initial_width) // 2,
+                available.top() + (available.height() - initial_height) // 2,
+            )
+        else:
+            self.resize(1460, 960)
+            self.setMinimumSize(640, 480)
         self.setStyleSheet(
             style_for_theme(self.config.get("studio", {}).get("theme", "dark"))
         )
@@ -327,6 +359,7 @@ class StudioWindow(QMainWindow):
         self.flush_timer.start()
         self._update_badge()
         self._apply_appearance()
+        self._update_add_button()
         self._install_profiler()
         self.refresh_history()
         if self.history.count():
@@ -361,8 +394,11 @@ class StudioWindow(QMainWindow):
         centered.setContentsMargins(0, 0, 0, 0)
         centered.addStretch(1)
         column = QWidget()
+        self.chat_column = column
         column.setObjectName("chatColumn")
-        column.setMaximumWidth(960)
+        column.setMinimumWidth(0)
+        column.setMaximumWidth(1800)
+        column.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         content = QVBoxLayout(column)
         content.setContentsMargins(0, 0, 0, 0)
         content.setSpacing(10)
@@ -407,24 +443,32 @@ class StudioWindow(QMainWindow):
         composer_layout.addWidget(self.attachments)
         self.input = Composer()
         self.input.submitted.connect(self.send)
+        self.input.textChanged.connect(self._sync_tool_mentions)
+        self.input.textChanged.connect(self._update_tool_suggestions)
+        self.input.cursorPositionChanged.connect(self._update_tool_suggestions)
+        self.input.installEventFilter(self)
+        self._tool_catalog_cache = None
+        self._tool_mention_aliases = {}
+        self._mention_range = None
+        self._build_tool_suggestion_popup()
         self.input.files_dropped.connect(self.attachments.add_paths)
         self.input.image_pasted.connect(self.attachments.add_image)
         composer_layout.addWidget(self.input)
         row = QHBoxLayout()
-        self.attach_button = QToolButton()
-        self.attach_button.setObjectName("composerAccessory")
-        self.attach_button.setText("📎")
-        self.attach_button.setToolTip(
-            "Attach images or files (you can also paste or drop them)"
-        )
-        self.attach_button.clicked.connect(self._choose_attachments)
-        row.addWidget(self.attach_button)
+        row.setSpacing(8)
         self.tools_shortcut = QToolButton()
         self.tools_shortcut.setObjectName("composerAccessory")
-        self.tools_shortcut.setText("+")
-        self.tools_shortcut.setToolTip("Choose tools")
-        self.tools_shortcut.clicked.connect(self.choose_tools)
+        self.tools_shortcut.setText("＋")
+        self.tools_shortcut.setToolTip("Add photos, files, tools or integrations")
+        self.tools_shortcut.setPopupMode(QToolButton.InstantPopup)
+        self.add_menu = QMenu(self.tools_shortcut)
+        self.add_menu.aboutToShow.connect(self._populate_add_menu)
+        self.tools_shortcut.setMenu(self.add_menu)
+        # Backwards-compatible handle; there is now one unified composer button.
+        self.attach_button = self.tools_shortcut
         row.addWidget(self.tools_shortcut)
+        self.selected_tools = []
+        self._mentioned_tools = []
         self.voice_button = QToolButton()
         self.voice_button.setObjectName("voiceModeButton")
         self.voice_button.setText("◉ Voice")
@@ -433,31 +477,39 @@ class StudioWindow(QMainWindow):
         )
         self.voice_button.clicked.connect(self.open_voice)
         row.addWidget(self.voice_button)
+        row.addStretch(1)
+
+        # Secondary controls get their own line so the composer remains usable
+        # on compact laptop windows and high-DPI displays.
+        meta_row = QHBoxLayout()
+        meta_row.setSpacing(8)
         reasoning_title = QLabel("Reasoning")
         reasoning_title.setObjectName("composerHint")
-        row.addWidget(reasoning_title)
+        meta_row.addWidget(reasoning_title)
         self.reasoning_slider = QSlider(Qt.Horizontal)
         self.reasoning_slider.setObjectName("reasoningSlider")
         self.reasoning_slider.setRange(0, 4)
         self.reasoning_slider.setSingleStep(1)
         self.reasoning_slider.setPageStep(1)
         self.reasoning_slider.setTickInterval(1)
-        self.reasoning_slider.setFixedWidth(150)
+        self.reasoning_slider.setFixedWidth(132)
         self.reasoning_slider.setToolTip("Auto · Off · Low · Medium · High")
         self.reasoning_slider.valueChanged.connect(self._reasoning_slider_changed)
-        row.addWidget(self.reasoning_slider)
+        meta_row.addWidget(self.reasoning_slider)
         self.reasoning_label = QLabel("Auto")
         self.reasoning_label.setObjectName("composerHint")
-        self.reasoning_label.setMinimumWidth(48)
-        row.addWidget(self.reasoning_label)
-        row.addStretch()
+        self.reasoning_label.setMinimumWidth(42)
+        meta_row.addWidget(self.reasoning_label)
+        meta_row.addStretch(1)
         self.busy_mode = QComboBox()
         self.busy_mode.addItems(["Steer current task", "Queue next message"])
         self.busy_mode.setToolTip("What a new message does while Daena is working")
-        row.addWidget(self.busy_mode)
+        self.busy_mode.setMaximumWidth(160)
+        meta_row.addWidget(self.busy_mode)
         self.busy_mode.hide()
         self.context_meter = ContextMeter()
-        row.addWidget(self.context_meter)
+        self.context_meter.setMaximumWidth(112)
+        meta_row.addWidget(self.context_meter)
         self.stop_button = QPushButton("■")
         self.stop_button.setParent(panel)
         self.stop_button.setObjectName("danger")
@@ -474,16 +526,24 @@ class StudioWindow(QMainWindow):
         self.send_button.clicked.connect(self._composer_action)
         row.addWidget(self.send_button)
         composer_layout.addLayout(row)
+        composer_layout.addLayout(meta_row)
         content.addWidget(panel)
         note = QLabel("Daena can make mistakes. Check important changes.")
         note.setWordWrap(True)
         note.setObjectName("composerNote")
         note.setAlignment(Qt.AlignCenter)
         content.addWidget(note)
-        centered.addWidget(column, 8)
+        # Keep the conversation centered, but use 90% of the available
+        # width before applying the large-screen readability ceiling above.
+        centered.addWidget(column, 18)
         centered.addStretch(1)
         root.addLayout(centered, 1)
         self.queued = []
+        self._queued_reply_cards = []
+        self._pending_steering_texts = []
+        # Messages submitted after got_result() need archiving in the next run;
+        # earlier submissions are already part of the current run's archive.
+        self._pending_steering_archive_next = []
         self.pages.addWidget(page)
 
     def _refresh_model_menu(self):
@@ -592,13 +652,313 @@ class StudioWindow(QMainWindow):
         self.input.setPlainText(prompt)
         self.input.setFocus()
 
+    def _build_tool_suggestion_popup(self):
+        self.tool_suggestion_popup = QFrame(
+            self,
+            Qt.Tool | Qt.FramelessWindowHint | Qt.WindowDoesNotAcceptFocus,
+        )
+        self.tool_suggestion_popup.setFocusPolicy(Qt.NoFocus)
+        self.tool_suggestion_popup.setObjectName("toolSuggestionPopup")
+        self.tool_suggestion_popup.setFrameShape(QFrame.StyledPanel)
+        layout = QVBoxLayout(self.tool_suggestion_popup)
+        layout.setContentsMargins(8, 8, 8, 8)
+        layout.setSpacing(5)
+        title = QLabel("Tools")
+        title.setObjectName("toolSuggestionTitle")
+        layout.addWidget(title)
+        self.tool_suggestion_list = QListWidget()
+        self.tool_suggestion_list.setObjectName("toolSuggestionList")
+        self.tool_suggestion_list.setUniformItemSizes(True)
+        self.tool_suggestion_list.setFocusPolicy(Qt.NoFocus)
+        self.tool_suggestion_list.itemClicked.connect(
+            lambda item: self._accept_tool_suggestion(item)
+        )
+        layout.addWidget(self.tool_suggestion_list)
+        self.tool_suggestion_popup.hide()
+
+    def _active_mention_range(self):
+        text = self.input.toPlainText()
+        cursor = self.input.textCursor().position()
+        before = text[:cursor]
+        match = re.search(r"(?<![\w@])@([a-zA-Z0-9_]*)$", before)
+        if not match:
+            return None
+        return match.start(), cursor, match.group(1).casefold()
+
+    def _update_tool_suggestions(self, *args):
+        if not hasattr(self, "tool_suggestion_popup"):
+            return
+        mention = self._active_mention_range()
+        if mention is None:
+            self._mention_range = None
+            self.tool_suggestion_popup.hide()
+            return
+        start, end, query = mention
+        self._mention_range = (start, end)
+        entries = [
+            entry for entry in self._tool_catalog()
+            if entry["enabled"] and (
+                not query
+                or entry["token"].casefold().startswith(query)
+                or query in entry["label"].casefold()
+            )
+        ]
+        self.tool_suggestion_list.clear()
+        for entry in entries[:40]:
+            item = QListWidgetItem(
+                f"{entry['label']}   ·   @{entry['token']}"
+            )
+            item.setData(Qt.UserRole, entry["token"])
+            item.setData(Qt.UserRole + 1, entry["name"])
+            item.setToolTip(entry["description"])
+            self.tool_suggestion_list.addItem(item)
+        if not entries:
+            self.tool_suggestion_popup.hide()
+            return
+        self.tool_suggestion_list.setCurrentRow(0)
+        row_height = self.tool_suggestion_list.sizeHintForRow(0)
+        row_height = max(38, row_height)
+        visible_rows = min(7, len(entries))
+        self.tool_suggestion_list.setFixedHeight(visible_rows * row_height + 8)
+        self.tool_suggestion_popup.setFixedWidth(
+            min(430, max(300, self.input.viewport().width() - 12))
+        )
+        self.tool_suggestion_popup.adjustSize()
+        cursor_rect = self.input.cursorRect()
+        global_bottom = self.input.mapToGlobal(
+            QPoint(max(0, cursor_rect.right() - self.tool_suggestion_popup.width()),
+                   cursor_rect.bottom() + 6)
+        )
+        screen = QGuiApplication.screenAt(global_bottom) or QGuiApplication.primaryScreen()
+        if screen is not None:
+            bounds = screen.availableGeometry()
+            x = min(
+                max(bounds.left(), global_bottom.x()),
+                max(bounds.left(), bounds.right() - self.tool_suggestion_popup.width() + 1),
+            )
+            y = global_bottom.y()
+            if y + self.tool_suggestion_popup.height() > bounds.bottom():
+                y = self.input.mapToGlobal(QPoint(0, cursor_rect.top())).y() - self.tool_suggestion_popup.height() - 6
+            y = min(
+                max(bounds.top(), y),
+                max(bounds.top(), bounds.bottom() - self.tool_suggestion_popup.height() + 1),
+            )
+            global_bottom = QPoint(x, y)
+        self.tool_suggestion_popup.move(global_bottom)
+        self.tool_suggestion_popup.show()
+        self.tool_suggestion_popup.raise_()
+
+    def _accept_tool_suggestion(self, item=None):
+        if item is None:
+            item = self.tool_suggestion_list.currentItem()
+        if item is None or self._mention_range is None:
+            return
+        token = str(item.data(Qt.UserRole))
+        start, end = self._mention_range
+        cursor = self.input.textCursor()
+        cursor.setPosition(start)
+        cursor.setPosition(end, QTextCursor.KeepAnchor)
+        cursor.insertText(f"@{token} ")
+        self.input.setTextCursor(cursor)
+        self.input.setFocus()
+        self.tool_suggestion_popup.hide()
+
+    def eventFilter(self, watched, event):
+        if watched is self.input and getattr(self.input, "_composing", False):
+            return super().eventFilter(watched, event)
+        if watched is self.input and self.tool_suggestion_popup.isVisible():
+            if event.type() == QEvent.KeyPress:
+                key = event.key()
+                count = self.tool_suggestion_list.count()
+                row = self.tool_suggestion_list.currentRow()
+                if key == Qt.Key_Down and count:
+                    self.tool_suggestion_list.setCurrentRow((row + 1) % count)
+                    return True
+                if key == Qt.Key_Up and count:
+                    self.tool_suggestion_list.setCurrentRow((row - 1) % count)
+                    return True
+                if key in (Qt.Key_Return, Qt.Key_Enter, Qt.Key_Tab) and count:
+                    self._accept_tool_suggestion()
+                    return True
+                if key == Qt.Key_Escape:
+                    self.tool_suggestion_popup.hide()
+                    return True
+        return super().eventFilter(watched, event)
+
+    def _active_composer_tools(self):
+        return list(dict.fromkeys([*self.selected_tools, *self._mentioned_tools]))
+
+    def _sync_tool_mentions(self):
+        entries = self._tool_catalog()
+        currently_available = {
+            entry["name"] for entry in entries if entry["enabled"]
+        }
+        self.selected_tools = [
+            name for name in self.selected_tools if name in currently_available
+        ]
+        policy = SecurityPolicy.from_config(self.config.get("security"))
+        catalog = set(policy.allowed_tools)
+        if not policy.allow_network_tools:
+            catalog.difference_update({"browser_use", "web_search", "web_fetch"})
+            catalog = {name for name in catalog if not name.startswith("mcp_")}
+        _, names = extract_tool_mentions(
+            self.input.toPlainText(), catalog, self._tool_mention_aliases
+        )
+        self._mentioned_tools = names
+        self._update_add_button()
+
+    def _update_add_button(self):
+        active = self._active_composer_tools()
+        count = len(active)
+        self.tools_shortcut.setText("＋" if not count else f"＋ {count}")
+        self.tools_shortcut.setToolTip(
+            "Add photos, files, tools or integrations"
+            + (f"\nSelected: {', '.join(active)}" if count else "")
+        )
+
+    def _toggle_selected_tool(self, name, checked):
+        names = list(self.selected_tools)
+        if checked and name not in names:
+            names.append(name)
+        elif not checked and name in names:
+            names.remove(name)
+        self.selected_tools = names
+        self._update_add_button()
+
+    def _tool_catalog(self, refresh=False):
+        if self._tool_catalog_cache is not None and not refresh:
+            return self._tool_catalog_cache
+        policy = SecurityPolicy.from_config(self.config.get("security"))
+        allowed = set(policy.allowed_tools)
+        network = policy.allow_network_tools
+        registry = ToolRegistry()
+        registry.discover()
+        entries = []
+        aliases = {}
+        for name, tool in sorted(registry.tools.items()):
+            if name in {"tool_search", "task_finish"}:
+                continue
+            needs_network = bool(getattr(tool, "requires_network", False)) or name in {
+                "browser_use", "web_search", "web_fetch"
+            }
+            enabled = name in allowed and (network or not needs_network)
+            reason = "" if enabled else (
+                "Disabled by workspace tool permissions."
+                if name not in allowed
+                else "Enable network tools in workspace security settings."
+            )
+            entries.append({
+                "name": name,
+                "token": name,
+                "label": LABELS.get(name, name.replace("_", " ").title()),
+                "description": getattr(tool, "description", ""),
+                "enabled": enabled,
+                "reason": reason,
+            })
+
+        servers = (self.config.get("mcp") or {}).get("servers") or {}
+        for server_name, settings in sorted(servers.items()):
+            if not isinstance(settings, dict):
+                continue
+            namespace = f"mcp_{server_name}_*"
+            token = re.sub(r"[^a-zA-Z0-9_]", "_", str(server_name)).strip("_").lower()
+            if not token or not token[0].isalpha():
+                continue
+            if token in registry.tools or token in {
+                "browser", "web", "computer", "desktop"
+            } or token in aliases:
+                token = f"mcp_{token}"
+            if token in aliases:
+                continue
+            is_enabled = bool(settings.get("enabled", False))
+            permitted = namespace in allowed and network and is_enabled
+            aliases[token] = namespace
+            entries.append({
+                "name": namespace,
+                "token": token,
+                "label": f"Integration · {server_name}",
+                "description": (
+                    str(settings.get("description") or "Configured MCP integration")
+                ),
+                "enabled": permitted,
+                "reason": "" if permitted else (
+                    "Enable this MCP server and allow it in workspace security settings."
+                ),
+            })
+        self._tool_mention_aliases = aliases
+        self._tool_catalog_cache = entries
+        return entries
+
+    def _populate_add_menu(self):
+        menu = self.add_menu
+        menu.clear()
+
+        files_menu = menu.addMenu("Photos and files")
+        files_menu.addAction("Add photos…", self._choose_images)
+        files_menu.addAction("Add files…", self._choose_attachments)
+        files_menu.addSeparator()
+        hint = files_menu.addAction("Paste or drag files into the message")
+        hint.setEnabled(False)
+
+        menu.addSeparator()
+        tools_menu = menu.addMenu("All tools")
+        search = QLineEdit()
+        search.setPlaceholderText("Search tools…")
+        search.setClearButtonEnabled(True)
+        search_action = QWidgetAction(tools_menu)
+        search_action.setDefaultWidget(search)
+        tools_menu.addAction(search_action)
+        tools_menu.addSeparator()
+        tool_actions = []
+        active = set(self._active_composer_tools())
+        for entry in self._tool_catalog():
+            action = tools_menu.addAction(
+                f"{entry['label']}    ·    {entry['token']}"
+            )
+            action.setData(entry["name"])
+            action.setCheckable(True)
+            action.setChecked(entry["name"] in active)
+            action.setEnabled(entry["enabled"])
+            action.setToolTip(
+                entry["description"] if entry["enabled"] else entry["reason"]
+            )
+            action.triggered.connect(
+                lambda checked=False, selected=entry["name"]:
+                self._toggle_selected_tool(selected, checked)
+            )
+            tool_actions.append((action, entry))
+
+        def filter_actions(text):
+            query = str(text).strip().casefold()
+            for action, entry in tool_actions:
+                searchable = " ".join(
+                    (entry["name"], entry["token"], entry["label"], entry["description"])
+                ).casefold()
+                action.setVisible(not query or query in searchable)
+
+        search.textChanged.connect(filter_actions)
+        menu.addSeparator()
+        menu.addAction("Manage tool permissions…", self.choose_tools)
+        menu.addAction(
+            "Manage integrations…",
+            lambda: (self.nav.setCurrentRow(4), self.settings.sections.setCurrentRow(4)),
+        )
+
     def choose_tools(self):
         if self.busy:
             return
         dialog = ToolScopeDialog(self.config, self)
         if dialog.exec() == QDialog.Accepted:
             config = deepcopy(self.config)
-            config.setdefault("security", {})["allowed_tools"] = dialog.editor.scope()
+            scope = set(dialog.editor.scope())
+            # The built-in picker does not list MCP namespaces; preserve the
+            # user's explicit server permissions while editing built-in tools.
+            scope.update(
+                name for name in
+                SecurityPolicy.from_config(self.config.get("security")).allowed_tools
+                if name.startswith("mcp_") and name.endswith("_*")
+            )
+            config.setdefault("security", {})["allowed_tools"] = sorted(scope)
             self.apply_config(config)
 
     def _build_graph(self):
@@ -741,7 +1101,17 @@ class StudioWindow(QMainWindow):
 
     def _choose_attachments(self):
         paths, _ = QFileDialog.getOpenFileNames(
-            self, "Attach images or files", str(self.workspace)
+            self, "Attach files", str(self.workspace)
+        )
+        if paths:
+            self.attachments.add_paths(paths)
+
+    def _choose_images(self):
+        paths, _ = QFileDialog.getOpenFileNames(
+            self,
+            "Attach photos",
+            str(self.workspace),
+            "Images (*.png *.jpg *.jpeg *.webp *.gif *.bmp);;All files (*)",
         )
         if paths:
             self.attachments.add_paths(paths)
@@ -767,9 +1137,30 @@ class StudioWindow(QMainWindow):
             self.send()
 
     def send(self):
-        text = self.input.toPlainText().strip()
+        # Refresh aliases/catalog after settings changes even when the draft text
+        # itself has not changed since the last key event.
+        self._tool_catalog()
+        raw_text = self.input.toPlainText().strip()
+        policy = SecurityPolicy.from_config(self.config.get("security"))
+        mention_catalog = set(policy.allowed_tools)
+        if not policy.allow_network_tools:
+            mention_catalog.difference_update({"browser_use", "web_search", "web_fetch"})
+            mention_catalog = {
+                name for name in mention_catalog if not name.startswith("mcp_")
+            }
+        text, mentioned_tools = extract_tool_mentions(
+            raw_text, mention_catalog, self._tool_mention_aliases
+        )
+        selected_tools = list(
+            dict.fromkeys([*self.selected_tools, *self._mentioned_tools, *mentioned_tools])
+        )
         files = self.attachments.paths
         if not text and not files:
+            if selected_tools:
+                self.error("Add a task or question after selecting a tool.")
+            return
+        if selected_tools and self.busy:
+            self.error("Stop the current task before starting a turn with newly selected tools.")
             return
         if files and self.busy:
             self.error("Attachments can be sent when Daena is idle; wait or stop first")
@@ -784,7 +1175,10 @@ class StudioWindow(QMainWindow):
                 return
             if self.busy_mode.currentIndex() == 1:
                 self.queued.append(text)
-                self.add_message("Queued", text)
+                self.add_message("You", text)
+                self._queued_reply_cards.append(
+                    self.transcript.reserve_reply("● Waiting in queue")
+                )
                 if self.voice_controller is not None:
                     self.voice_controller.acknowledge_submission()
                 return
@@ -792,9 +1186,18 @@ class StudioWindow(QMainWindow):
                 self.error("The model is still initializing; try again shortly")
                 self.input.setPlainText(text)
                 return
+            # Keep any buffered tokens on the response that was already in
+            # progress. The transcript is split only when the runtime consumes
+            # this guidance, after the current tool receipts have arrived.
+            self.flush_stream()
             self.agent.steer(text)
-            self.add_message("You · steering", text)
-            self.record({"type": "user_message", "text": text})
+            self._pending_steering_texts.append(text)
+            if self._result is not None:
+                self._pending_steering_archive_next.append(text)
+            self.add_message("You", text)
+            self.transcript.prepare_steering_turn()
+            self._steering_ui_pending = True
+            self.record({"type": "user_message", "text": text, "steering": True})
             if self.voice_controller is not None:
                 self.voice_controller.acknowledge_submission()
             return
@@ -802,10 +1205,26 @@ class StudioWindow(QMainWindow):
             stage_attachments(self.workspace, self.attachments.take()) if files else []
         )
         self.start_worker(
-            text or "Please look at the attached file(s).", attachments=staged
+            text or "Please look at the attached file(s).",
+            attachments=staged,
+            selected_tools=selected_tools,
         )
+        self.selected_tools = []
+        self._mentioned_tools = []
+        self._update_add_button()
 
-    def start_worker(self, prompt, blueprint=None, attachments=None):
+    def start_worker(
+        self,
+        prompt,
+        blueprint=None,
+        attachments=None,
+        selected_tools=None,
+        *,
+        existing_user_messages=None,
+        archive_user_messages=None,
+        promote_pending_reply=False,
+        reply_card=None,
+    ):
         if self.busy:
             return
         attachments = attachments or []
@@ -842,15 +1261,25 @@ class StudioWindow(QMainWindow):
         self.pending_thought = ""
         if not self._automation_run:
             self.last_prompt = prompt
-        self.record(
-            {"type": "user_message", "text": prompt}
-            | ({"attachments": attachments} if attachments else {})
-        )
+        if existing_user_messages is None:
+            self.record(
+                {"type": "user_message", "text": prompt}
+                | ({"attachments": attachments} if attachments else {})
+            )
+        for submitted_text in archive_user_messages or []:
+            self.record({"type": "user_message", "text": submitted_text})
         if blueprint is not None:
             self.record({"type": "blueprint", "graph": blueprint.dump()})
         else:
-            self.add_message("You", prompt, attachments)
-            self.transcript.begin_turn()
+            if existing_user_messages is None:
+                self.add_message("You", prompt, attachments)
+                self.transcript.begin_turn()
+            elif promote_pending_reply:
+                self.transcript.promote_pending_after_completion()
+            elif reply_card is not None:
+                self.transcript.activate_reserved_reply(reply_card)
+            elif self.transcript.live is None:
+                self.transcript.begin_turn()
             self.transcript.set_status("● Thinking")
         self.execution.setEnabled(False)
         self.reasoning_slider.setEnabled(False)
@@ -876,15 +1305,22 @@ class StudioWindow(QMainWindow):
             voice_options["runtime_instructions"] = {
                 "voice_mode": VOICE_SYSTEM_INSTRUCTION if voice_active else None
             }
+        worker_options = dict(voice_options)
+        # Keep the optional vision payload out of normal text-only launches;
+        # this also preserves compatibility with lightweight injected workers.
+        attached_images = image_paths(attachments)
+        if attached_images:
+            worker_options["image_paths"] = attached_images
+        if selected_tools:
+            worker_options["selected_tools"] = list(selected_tools)
         self.worker = RuntimeWorker(
             config,
             model_prompt,
             agent=self.agent if blueprint is None else None,
             session_id=self.session_id,
             blueprint=blueprint,
-            image_paths=image_paths(attachments),
             parent=self,
-            **voice_options,
+            **worker_options,
         )
         if self.agent_factory is not None and blueprint is None and self.agent is None:
             # Dependency injection is used by offline end-to-end tests.
@@ -933,6 +1369,16 @@ class StudioWindow(QMainWindow):
             self.voice_controller.on_event(event)
         kind = event.get("type")
         self.record(event)
+        if kind == "steering":
+            consumed_text = str(event.get("text", ""))
+            try:
+                self._pending_steering_texts.remove(consumed_text)
+            except ValueError:
+                pass
+            if not self._automation_run and self._steering_ui_pending:
+                self.flush_stream()
+                self.transcript.continue_after_steering()
+                self._steering_ui_pending = False
         if kind == "generation_start":
             self.flush_stream()
             if self.transcript.live and self.transcript.live.text:
@@ -1173,6 +1619,13 @@ class StudioWindow(QMainWindow):
         self.refresh_history()
 
     def worker_finished(self):
+        # A steering message can arrive after the loop's final steering check.
+        # Do not silently drop it when that run exits: replay unconsumed input as
+        # a normal next turn, reusing the user and assistant cards already shown.
+        unconsumed_steering = list(self._pending_steering_texts)
+        archive_steering = list(self._pending_steering_archive_next)
+        self._pending_steering_texts.clear()
+        self._pending_steering_archive_next.clear()
         self.busy = False
         if self.voice_controller is not None:
             self.voice_controller.agent_idle()
@@ -1203,6 +1656,7 @@ class StudioWindow(QMainWindow):
         old = self.worker
         self.worker = None
         self._automation_run = False
+        self._steering_ui_pending = False
         old.deleteLater()
         if self._closing:
             self.close()
@@ -1211,14 +1665,40 @@ class StudioWindow(QMainWindow):
             callback, self._after_stop = self._after_stop, None
             QTimer.singleShot(0, callback)
             return
+        if unconsumed_steering:
+            combined_prompt = "\n\n".join(unconsumed_steering)
+            self.start_worker(
+                combined_prompt,
+                existing_user_messages=unconsumed_steering,
+                archive_user_messages=archive_steering,
+                promote_pending_reply=True,
+            )
+            return
         if self.queued:
             text = self.queued.pop(0)
-            QTimer.singleShot(0, lambda: self.start_worker(text))
+            reply_card = (
+                self._queued_reply_cards.pop(0)
+                if self._queued_reply_cards
+                else None
+            )
+            self.start_worker(
+                text,
+                existing_user_messages=[text],
+                reply_card=reply_card,
+            )
 
     def stop(self):
         if self.voice_controller is not None:
             self.voice_controller.cancel_speech()
         self.queued.clear()
+        self.transcript.discard_reserved_replies(
+            self._queued_reply_cards, "Cancelled before processing"
+        )
+        self._queued_reply_cards.clear()
+        self._pending_steering_texts.clear()
+        self._pending_steering_archive_next.clear()
+        self._steering_ui_pending = False
+        self.transcript.discard_pending_turn("Cancelled before processing")
         if self.worker:
             self.send_button.setEnabled(False)
             self.send_button.setToolTip("Stopping…")
@@ -1373,6 +1853,14 @@ class StudioWindow(QMainWindow):
             self.error("Stop the running task before opening another conversation")
             return
         self.release_agent()
+        self._pending_steering_texts.clear()
+        self._pending_steering_archive_next.clear()
+        self._steering_ui_pending = False
+        self.queued.clear()
+        self._queued_reply_cards.clear()
+        self.selected_tools = []
+        self._mentioned_tools = []
+        self._update_add_button()
         self.session_id = uuid4()
         self.journal = []
         self.children = {}
@@ -1402,6 +1890,9 @@ class StudioWindow(QMainWindow):
             self.store.save_config(config)
             self.release_agent()
             self.config = deepcopy(config)
+            self._tool_catalog_cache = None
+            self._tool_mention_aliases = {}
+            self._sync_tool_mentions()
             self.settings.populate(config)
             self.skills.refresh()
             self._update_badge()
@@ -1428,6 +1919,9 @@ class StudioWindow(QMainWindow):
             self.workspace = Path(path).resolve()
             self.store = store
             self.config = config
+            self._tool_catalog_cache = None
+            self._tool_mention_aliases = {}
+            self._sync_tool_mentions()
             self.workspace_edit.setText(str(self.workspace))
             self.workspace_edit.setToolTip(str(self.workspace))
             self.workspace_button.setToolTip(f"Change workspace\n{self.workspace}")
@@ -1610,6 +2104,9 @@ class StudioWindow(QMainWindow):
                 self.workspace = original_workspace
                 self.store = store
                 self.config = config
+                self._tool_catalog_cache = None
+                self._tool_mention_aliases = {}
+                self._sync_tool_mentions()
                 self.workspace_edit.setText(str(self.workspace))
                 self.workspace_edit.setToolTip(str(self.workspace))
                 self.workspace_button.setToolTip(f"Change workspace\n{self.workspace}")

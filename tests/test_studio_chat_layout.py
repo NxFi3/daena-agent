@@ -136,3 +136,206 @@ def test_launcher_constructs_and_shows_studio(qt_app, tmp_path, monkeypatch):
     monkeypatch.setattr(QApplication, "exec", run)
     assert main(["--cwd", str(tmp_path)]) == 0
     assert len(shown) == 1
+
+
+def test_persian_composer_keeps_editor_shell_ltr_and_document_rtl(qt_app):
+    from PySide6.QtCore import Qt
+    from src.studio.widgets import Composer
+
+    composer = Composer()
+    composer.setPlainText("سلام Daena، مسیر /home/test رو بررسی کن")
+    assert composer.layoutDirection() == Qt.LeftToRight
+    assert composer.document().defaultTextOption().alignment() & Qt.AlignRight
+    composer.setPlainText("Please inspect /home/test")
+    assert composer.layoutDirection() == Qt.LeftToRight
+    assert composer.document().defaultTextOption().alignment() & Qt.AlignLeft
+    composer.close()
+
+
+def test_user_message_bubble_is_visible_and_painted_after_insertion(qt_app):
+    from PySide6.QtTest import QTest
+    from src.studio.theme import palette_for_theme, style_for_theme
+    from src.studio.widgets import ConversationView
+
+    view = ConversationView("dark")
+    view.setStyleSheet(style_for_theme("dark"))
+    view.resize(900, 600)
+    view.show()
+    card = view.add_message("You", "A visible user message")
+    QTest.qWait(80)
+    qt_app.processEvents()
+
+    assert card.isVisible()
+    assert card.body.isVisible()
+    assert card.parentWidget().isVisible()
+    assert card.height() < 100
+
+    image = card.grab().toImage()
+    expected = palette_for_theme("dark")["user"]
+    assert image.pixelColor(4, 4).name() == expected
+    # The message-body widget must not paint over the rounded user-card fill.
+    x = card.width() - 24
+    y = card.body.y() + card.body.height() - 3
+    assert image.pixelColor(x, y).name() == expected
+    view.close()
+
+
+def test_persian_composer_preserves_text_cursor_when_mixing_scripts(qt_app):
+    from PySide6.QtCore import Qt
+    from PySide6.QtGui import QTextCursor
+    from src.studio.widgets import Composer
+
+    composer = Composer()
+    composer.resize(420, 56)
+    composer.show()
+    composer.setPlainText("سلام، مسیر /home/test را بررسی کن")
+    cursor = composer.textCursor()
+    cursor.movePosition(QTextCursor.End)
+    cursor.insertText(" — then continue in English")
+    composer.setTextCursor(cursor)
+    qt_app.processEvents()
+
+    assert composer.layoutDirection() == Qt.LeftToRight
+    assert composer.textCursor().position() == len(composer.toPlainText())
+    assert composer.toPlainText().endswith("then continue in English")
+    assert composer.document().defaultTextOption().alignment() & Qt.AlignRight
+    composer.close()
+
+
+def test_persian_markdown_blocks_are_right_aligned_and_mixed_text_stays_safe(qt_app):
+    from PySide6.QtCore import Qt
+    from src.studio.widgets import MarkdownBody
+
+    body = MarkdownBody()
+    body.setMarkdown("سلام Daena، لینک https://example.com و عدد 123\n\nEnglish paragraph")
+    block = body.document().begin()
+    while block.isValid() and not block.text().strip():
+        block = block.next()
+    first = block.blockFormat()
+    block = block.next()
+    while block.isValid() and not block.text().strip():
+        block = block.next()
+    second = block.blockFormat()
+    assert first.layoutDirection() == Qt.RightToLeft
+    assert first.alignment() & Qt.AlignRight
+    assert second.layoutDirection() == Qt.LeftToRight
+    body.close()
+
+
+
+def test_user_bubble_stays_inside_ltr_transcript_bounds(qt_app):
+    from PySide6.QtCore import Qt
+    from src.studio.widgets import ConversationView
+
+    view = ConversationView()
+    view.resize(900, 600)
+    view.show()
+    card = view.add_message("You", "سلام " + ("متن فارسی و English mixed " * 24))
+    qt_app.processEvents()
+    row = card.parentWidget()
+    assert view.layoutDirection() == Qt.LeftToRight
+    assert row.layoutDirection() == Qt.LeftToRight
+    assert card.width() <= view._bubble_limit()
+    assert card.geometry().right() <= row.width()
+    view.close()
+
+
+def test_composer_expands_for_long_messages_then_scrolls(qt_app):
+    from PySide6.QtTest import QTest
+    from src.studio.widgets import Composer
+
+    composer = Composer()
+    composer.resize(360, 56)
+    composer.show()
+    qt_app.processEvents()
+    composer.setPlainText("این یک متن طولانی است که باید چندین خط شود. " * 50)
+    QTest.qWait(30)
+    qt_app.processEvents()
+    assert composer.height() > composer.MIN_HEIGHT
+    assert composer.height() <= composer.MAX_HEIGHT
+
+    composer.setPlainText("متن خیلی طولانی. " * 500)
+    QTest.qWait(30)
+    qt_app.processEvents()
+    assert composer.height() == composer.MAX_HEIGHT
+    assert composer.verticalScrollBar().maximum() > 0
+
+    composer.clear()
+    QTest.qWait(30)
+    qt_app.processEvents()
+    assert composer.height() == composer.MIN_HEIGHT
+    composer.close()
+
+
+def test_user_bubbles_fit_multiple_window_widths(qt_app):
+    from PySide6.QtTest import QTest
+    from src.studio.widgets import ConversationView
+
+    view = ConversationView()
+    view.setMinimumSize(0, 0)
+    view.show()
+    card = view.add_message(
+        "You",
+        "سلام و متن ترکیبی English " * 90
+        + "\nhttps://example.com/a/very/long/path/that/should/wrap "
+        + "x" * 180,
+    )
+    for width in (320, 420, 640, 900, 1280):
+        view.resize(width, 560)
+        QTest.qWait(80)
+        qt_app.processEvents()
+        row = card.parentWidget()
+        assert card.width() <= view._bubble_limit()
+        assert card.width() <= row.width()
+        assert card.geometry().left() >= 0
+        assert card.geometry().right() < row.width()
+    view.close()
+
+
+def test_studio_chat_column_uses_most_of_the_available_width(qt_app, tmp_path):
+    from src.studio.window import StudioWindow
+
+    window = StudioWindow(tmp_path)
+    window.resize(1360, 900)
+    window.show()
+    qt_app.processEvents()
+
+    assert window.chat_column.width() >= int(window.pages.width() * 0.85)
+    assert window.chat_column.maximumWidth() >= 1600
+    window.close()
+
+
+def test_transcript_uses_responsive_gutters_instead_of_fixed_850px_content(qt_app):
+    from PySide6.QtTest import QTest
+    from src.studio.widgets import ConversationView
+
+    view = ConversationView()
+    view.resize(1800, 620)
+    view.show()
+    for width in (640, 900, 1280, 1800):
+        view.resize(width, 620)
+        QTest.qWait(70)
+        qt_app.processEvents()
+        margins = view.layout.contentsMargins()
+        available = view.viewport().width()
+        content = available - margins.left() - margins.right()
+        assert content >= int(available * 0.90)
+        assert margins.left() <= 48
+        assert margins.right() <= 48
+    view.close()
+
+
+
+def test_markdown_wraps_unbroken_urls_and_long_tokens(qt_app):
+    from PySide6.QtWidgets import QApplication
+    from src.studio.widgets import MarkdownBody
+
+    body = MarkdownBody()
+    body.resize(280, 180)
+    body.show()
+    body.setMarkdown("x" * 800)
+    QApplication.processEvents()
+    block = body.document().begin()
+    assert block.layout().lineCount() > 1
+    assert body.horizontalScrollBar().maximum() == 0
+    body.close()

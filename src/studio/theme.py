@@ -71,7 +71,7 @@ _PALETTES = {
 
 _STYLES = Template("""
 QMainWindow,QDialog {background:$bg;}
-QWidget {background:$bg;color:$text;font-family:'Inter','Segoe UI','Helvetica Neue',sans-serif;font-size:13px;}
+QWidget {background:$bg;color:$text;font-family:'Inter','Vazirmatn','Noto Sans Arabic','Noto Sans','DejaVu Sans','Segoe UI','Helvetica Neue',sans-serif;font-size:14px;}
 QLabel {background:transparent;}
 QLabel#brand,QLabel#sidebarBrand {font-size:19px;font-weight:700;color:$text;}
 QLabel#sidebarBrand {padding:8px 10px 14px;}
@@ -156,11 +156,12 @@ QProgressBar {border:0;border-radius:3px;background:$surface;height:6px;text-ali
 QProgressBar::chunk {background:$accent;border-radius:3px;}
 QWidget#chatColumn {background:$bg;}
 QFrame#composerPanel {background:$surface;border:1px solid $border;border-radius:26px;}
-QPlainTextEdit#composer {background:transparent;border:0;padding:5px 8px;font-size:15px;selection-background-color:$selected;}
+QPlainTextEdit#composer {background:transparent;color:$text;border:0;padding:5px 8px;font-family:'Vazirmatn','Noto Sans Arabic','Noto Sans','Inter','DejaVu Sans',sans-serif;font-size:16px;selection-background-color:$selected;}
+QWidget#messageBody {background:transparent;border:0;}
 QScrollArea#conversation,QWidget#conversationCanvas,QWidget#messageRow,QWidget#welcomeHost {background:$bg;border:0;}
 QFrame#assistantMessage {background:transparent;border:0;border-radius:0;}
 QFrame#userMessage {background:$user;border:0;border-radius:20px;}
-QFrame#assistantMessage QTextBrowser,QFrame#userMessage QTextBrowser {background:transparent;border:0;padding:0;font-size:15px;selection-background-color:$selected;}
+QFrame#assistantMessage QTextBrowser,QFrame#userMessage QTextBrowser {background:transparent;border:0;padding:0;font-family:'Vazirmatn','Noto Sans Arabic','Noto Sans','Inter','DejaVu Sans',sans-serif;font-size:16px;selection-background-color:$selected;}
 QLabel#messageStatus {color:$muted;font-size:12px;padding:2px 0 4px;}
 QToolButton#messageCopy {background:transparent;border:0;color:$dim;padding:4px 7px;font-size:11px;}
 QToolButton#messageCopy:hover {color:$text;background:$hover;}
@@ -205,6 +206,11 @@ QMenu {background:$surface;color:$text;border:1px solid $border;border-radius:12
 QMenu::item {padding:9px 22px;border-radius:8px;}
 QMenu::item:selected {background:$hover;}
 QMenu::separator {height:1px;background:$border;margin:5px 8px;}
+QFrame#toolSuggestionPopup {background:$surface;border:1px solid $border;border-radius:12px;}
+QLabel#toolSuggestionTitle {color:$muted;font-size:11px;font-weight:700;padding:3px 8px;}
+QListWidget#toolSuggestionList {background:transparent;border:0;padding:2px;outline:none;}
+QListWidget#toolSuggestionList::item {padding:10px 9px;border-radius:8px;color:$text;}
+QListWidget#toolSuggestionList::item:selected {background:$selected;color:$text;}
 """)
 
 

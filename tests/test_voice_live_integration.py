@@ -401,8 +401,16 @@ def test_actual_studio_keeps_voice_settings_and_busy_submission_usable(
         assert "Voice message during active work" in w.transcript.toPlainText()
         if busy_mode == 1:
             assert w.queued == ["Voice message during active work"]
+            assert w.transcript.cards[-2].objectName() == "userMessage"
+            assert w.transcript.cards[-2].text == "Voice message during active work"
+            assert w.transcript.cards[-1].objectName() == "assistantMessage"
+            assert w.transcript.cards[-1]._status_text == "● Waiting in queue"
         else:
-            assert not w.queued and "steering" in w.transcript.toPlainText().lower()
+            assert not w.queued
+            assert w.transcript.cards[-2].objectName() == "userMessage"
+            assert w.transcript.cards[-2].text == "Voice message during active work"
+            assert w.transcript.cards[-1] is w.transcript.pending_live
+            assert w.transcript.cards[-1].objectName() == "assistantMessage"
         release.set()
         wait_for(
             lambda: not w.busy and not w.queued and (busy_mode != 1 or len(calls) >= 2)

@@ -42,6 +42,7 @@ class ToolManager:
         self._context_stm = None
         self._session_id_provider = None
         self._active_tool_names: list[str] = []
+        self._pinned_tool_names: list[str] | None = None
         self._last_tool_search_query = ""
         self._mcp_loaded = False
         self._mcp_servers = []
@@ -436,7 +437,61 @@ class ToolManager:
 
     def reset_tool_selection(self) -> None:
         self._active_tool_names = []
+        self._pinned_tool_names = None
         self._last_tool_search_query = ""
+
+    def activate_tools(self, names):
+        """Validate and pin explicitly selected tools for one model turn.
+
+        A server namespace such as mcp_docs_* expands to that configured
+        server's currently available tools after MCP discovery completes.
+        """
+        visible = self.get_tools()
+        available = {
+            str((item.get("function") or {}).get("name", "")).strip().lower(): item
+            for item in visible
+            if isinstance(item, dict) and isinstance(item.get("function"), dict)
+        }
+        expanded = []
+        missing = []
+        for raw in names or ():
+            name = str(raw).strip().lower()
+            if not name:
+                continue
+            if name.endswith("_*"):
+                prefix = name[:-1]
+                matches = [item for item in available if item.startswith(prefix)]
+                if not matches:
+                    missing.append(name)
+                for item in matches:
+                    if item not in expanded:
+                        expanded.append(item)
+            elif name not in available:
+                missing.append(name)
+            elif name not in expanded:
+                expanded.append(name)
+        if missing:
+            raise ValueError(
+                "Selected tool(s) are unavailable or disabled by workspace permissions: "
+                + ", ".join(missing)
+            )
+        if not expanded:
+            raise ValueError("No available tools were selected.")
+        previous = (
+            list(self._active_tool_names),
+            None if self._pinned_tool_names is None else list(self._pinned_tool_names),
+            self._last_tool_search_query,
+        )
+        self._pinned_tool_names = list(expanded)
+        self._active_tool_names = list(expanded)
+        self._last_tool_search_query = "user-selected"
+        return previous
+
+    def restore_tool_selection(self, previous) -> None:
+        active, pinned, query = previous
+        self._active_tool_names = list(active)
+        self._pinned_tool_names = None if pinned is None else list(pinned)
+        self._last_tool_search_query = query
 
     def get_model_tools(
         self, *, schema_token_budget=None, chars_per_token=4.0, required_names=()
@@ -451,6 +506,52 @@ class ToolManager:
             if isinstance(definition, dict)
             and isinstance(definition.get("function"), dict)
         }
+
+        # A picker/@mention is an explicit user choice, not a discovery query.
+        # Send the selected schemas directly and omit tool_search for this turn.
+        if self._pinned_tool_names is not None:
+            always_names = {
+                name for name in by_name
+                if str(
+                    getattr(self.toolregistry.get(name), "model_exposure", "")
+                ).strip().lower() == "always"
+            }
+            selected_names = [
+                name for name in sorted(self.CORE_MODEL_TOOLS | always_names)
+                if name != "tool_search" and name in by_name
+            ]
+            selected_names.extend(
+                name for name in self._pinned_tool_names
+                if name in by_name and name not in selected_names
+            )
+            if schema_token_budget is None:
+                return [by_name[name] for name in selected_names]
+
+            import json
+            import math
+            from copy import deepcopy
+
+            # Explicitly selected tools are mandatory. Under pressure, retain
+            # those schemas first and add supporting core tools only if they fit.
+            mandatory = []
+            for name in [
+                *self._pinned_tool_names,
+                *required_names,
+                *sorted(always_names - {"tool_search"}),
+            ]:
+                if name in by_name and name not in mandatory:
+                    mandatory.append(name)
+
+            def fits(names):
+                payload = [deepcopy(by_name[name]) for name in names]
+                encoded = json.dumps(payload, ensure_ascii=False, default=str)
+                return math.ceil(len(encoded) / chars_per_token) <= schema_token_budget
+
+            packed = list(mandatory)
+            for name in selected_names:
+                if name not in packed and fits([*packed, name]):
+                    packed.append(name)
+            return [deepcopy(by_name[name]) for name in packed]
 
         search_definition = by_name.get("tool_search")
         if search_definition is None:
