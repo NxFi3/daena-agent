@@ -81,6 +81,15 @@ QLabel#muted,QLabel#quiet,QLabel#controlLabel {color:$muted;}
 QLabel#sidebarHeading {color:$dim;font-size:11px;font-weight:600;margin:18px 10px 4px;}
 QLabel#modelHint {color:$dim;font-size:12px;padding:4px 9px;}
 QLabel#composerHint {color:$muted;font-size:12px;}
+QLabel#contextMeter {color:$muted;font-size:12px;padding:0 6px;}
+QLabel#contextMeter[level="warn"] {color:#d29a3a;}
+QLabel#contextMeter[level="high"] {color:$danger;font-weight:600;}
+QFrame#attachChip {background:$surface;border:1px solid $border;border-radius:10px;}
+QToolButton#chipRemove {border:none;color:$muted;padding:0 4px;}
+QToolButton#chipRemove:hover {color:$danger;}
+QToolButton#fileChip {background:$surface;border:1px solid $border;border-radius:10px;padding:6px 10px;}
+QToolButton#fileChip:hover {border-color:$accent;}
+QLabel#mediaThumb {border:1px solid $border;border-radius:8px;}
 QLabel#composerNote {color:$dim;font-size:11px;padding-top:6px;}
 QLabel#runtimeStatus {color:$muted;font-size:11px;}
 QFrame#header {background:$bg;border:0;border-bottom:1px solid $border;}

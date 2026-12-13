@@ -440,6 +440,12 @@ class Loop:
         from src.tools.builtin.browser_use.integration import interaction_messages
 
         attachments = interaction_messages(self, names)
+        try:
+            from src.agent.attachments import attachment_messages
+
+            attachments = list(attachments) + attachment_messages(self, user_task)
+        except Exception:  # attachments must never break a run
+            pass
 
         def build_messages():
             return self.context.get_context(

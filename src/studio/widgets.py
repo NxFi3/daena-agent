@@ -31,6 +31,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from src.studio.media import extract_images, resolve_local, written_paths
+from src.studio.mediawidgets import MediaStrip
 from src.studio.theme import markdown_css, palette_for_theme
 from src.studio.toolview import (
     group_summary,
@@ -47,6 +49,8 @@ from src.studio.toolview import (
 
 class Composer(QPlainTextEdit):
     submitted = Signal()
+    files_dropped = Signal(list)
+    image_pasted = Signal(object)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -61,6 +65,30 @@ class Composer(QPlainTextEdit):
     def inputMethodEvent(self, event):
         self._composing = bool(event.preeditString())
         super().inputMethodEvent(event)
+
+    @staticmethod
+    def _local_files(source):
+        return [
+            url.toLocalFile()
+            for url in (source.urls() if source.hasUrls() else [])
+            if url.isLocalFile()
+        ]
+
+    def canInsertFromMimeData(self, source):
+        return (
+            source.hasImage()
+            or bool(self._local_files(source))
+            or super().canInsertFromMimeData(source)
+        )
+
+    def insertFromMimeData(self, source):
+        files = self._local_files(source)
+        if files:
+            self.files_dropped.emit(files)
+        elif source.hasImage():
+            self.image_pasted.emit(source.imageData())
+        else:
+            super().insertFromMimeData(source)
 
     def keyPressEvent(self, event):
         if event.key() in (Qt.Key_Return, Qt.Key_Enter):
@@ -169,8 +197,21 @@ _TOKENS = (
 )
 _HASH_COMMENTS = {"py", "python", "bash", "sh", "shell", "yaml", "yml", "toml", "ruby"}
 _SLASH_COMMENTS = {
-    "js", "jsx", "ts", "tsx", "javascript", "typescript", "c", "cpp", "java",
-    "go", "rust", "rs", "kotlin", "swift", "css",
+    "js",
+    "jsx",
+    "ts",
+    "tsx",
+    "javascript",
+    "typescript",
+    "c",
+    "cpp",
+    "java",
+    "go",
+    "rust",
+    "rs",
+    "kotlin",
+    "swift",
+    "css",
 }
 
 
@@ -207,7 +248,9 @@ class CodeHighlighter(QSyntaxHighlighter):
         marker = (
             "#"
             if self.language in _HASH_COMMENTS
-            else "//" if self.language in _SLASH_COMMENTS else ""
+            else "//"
+            if self.language in _SLASH_COMMENTS
+            else ""
         )
         position = text.find(marker) if marker else -1
         while position >= 0:
@@ -258,14 +301,16 @@ class CodeBlock(QFrame):
         if code == self.code and language == self.language:
             return
         previous = self.code
-        grew = language == self.language and bool(previous) and code.startswith(previous)
+        grew = (
+            language == self.language and bool(previous) and code.startswith(previous)
+        )
         self.language, self.code = language, code
         self.highlighter.language = str(language).lower()
         if grew:
             # Streaming: append the new tail instead of re-highlighting everything.
             cursor = self.editor.textCursor()
             cursor.movePosition(QTextCursor.End)
-            cursor.insertText(code[len(previous):])
+            cursor.insertText(code[len(previous) :])
         else:
             self.editor.setPlainText(code)
         self.editor.ensurePolished()
@@ -501,7 +546,9 @@ class ToolRow(QFrame):
         call = self.call
         parts = [f"{call['name']} · {call['status']}"]
         if call["arguments"]:
-            parts += [text for _, _, text in input_blocks(call["name"], call["arguments"])]
+            parts += [
+                text for _, _, text in input_blocks(call["name"], call["arguments"])
+            ]
             parts.append(str(call["arguments"])[:1200])
         if call["summary"]:
             parts.append(call["summary"][:1200])
@@ -662,7 +709,9 @@ class ThinkingText(QTextBrowser):
         width = max(80, self.viewport().width())
         if abs(self.document().textWidth() - width) > 1:
             self.document().setTextWidth(width)
-        height = max(28, min(self.MAX_HEIGHT, int(self.document().size().height()) + 10))
+        height = max(
+            28, min(self.MAX_HEIGHT, int(self.document().size().height()) + 10)
+        )
         if self.height() != height:
             self.setFixedHeight(height)
         bar = self.verticalScrollBar()
@@ -804,6 +853,10 @@ class MessageCard(QFrame):
         layout.addWidget(self.work)
         self.body = MessageBody(theme)
         layout.addWidget(self.body)
+        self.base_dir = None
+        self._written = {}
+        self.media = MediaStrip(220 if not user else 160)
+        layout.addWidget(self.media)
 
         self.status = QLabel()
         self.status.setObjectName("thinkingDots")
@@ -933,7 +986,7 @@ class MessageCard(QFrame):
             (metrics.horizontalAdvance(line) for line in self.text.split("\n")[:200]),
             default=0,
         )
-        if "```" in self.text:
+        if "```" in self.text or self.media._keys:
             longest = limit
         self.setFixedWidth(max(56, min(limit, longest + 44)))
 
@@ -957,6 +1010,8 @@ class MessageCard(QFrame):
     def finish_work(self):
         self._render_timer.stop()
         self._render_stream_markdown()
+        if self.base_dir is not None and self.text and not self._user:
+            self.add_media(extract_images(self.text[:20000], self.base_dir, limit=4))
         self._close_thinking()
         self._work_finished = True
         for group in self.tool_groups:
@@ -1031,7 +1086,32 @@ class MessageCard(QFrame):
     def add_detail(self, text):
         self.details.appendPlainText(text)
 
+    def add_media(self, paths):
+        for path in paths:
+            self.media.add(path)
+
+    def add_attachments(self, items):
+        """Show files that were sent with a user message."""
+        for item in items or []:
+            path = resolve_local(item.get("path", ""), self.base_dir)
+            if path is not None:
+                self.media.add(path)
+
+    def _collect_media(self, name, success, summary, content, call_id):
+        written = self._written.pop(call_id or name, [])
+        if not success or self.base_dir is None:
+            return
+        for raw in written:
+            path = resolve_local(raw, self.base_dir)
+            if path is not None:
+                self.media.add(path)
+        blob = f"{summary}\n{content if isinstance(content, str) else content!r}"
+        self.add_media(extract_images(blob[:20000], self.base_dir, limit=4))
+
     def add_tool_call(self, name, arguments=None, call_id=None, at=None):
+        paths = written_paths(name, arguments)
+        if paths:
+            self._written[call_id or name] = paths
         self.archive_phase()
         if not self._tools_open:
             if self.tools.calls:
@@ -1046,6 +1126,10 @@ class MessageCard(QFrame):
     def add_tool_result(
         self, name, success, summary="", call_id=None, content=None, at=None
     ):
+        try:
+            self._collect_media(name, success, summary, content, call_id)
+        except Exception:  # media preview is best-effort
+            pass
         for group in self.tool_groups:
             if any(
                 call["status"] == "running"
@@ -1081,6 +1165,7 @@ class ConversationView(QScrollArea):
         self.setWidget(self.container)
         self.cards = []
         self.live = None
+        self.base_dir_provider = None
         self._follow = True
         self._scroll_pending = False
         self._fit_timer = QTimer(self)
@@ -1208,7 +1293,7 @@ class ConversationView(QScrollArea):
             bar = self.verticalScrollBar()
             bar.setValue(bar.maximum())
 
-    def add_message(self, speaker, text):
+    def add_message(self, speaker, text, attachments=None):
         self._follow = True
         self.welcome.hide()
         card = MessageCard(
@@ -1217,6 +1302,10 @@ class ConversationView(QScrollArea):
             user=speaker.startswith("You") or speaker == "Queued",
             theme=self.theme,
         )
+        if callable(self.base_dir_provider):
+            card.base_dir = self.base_dir_provider()
+        if attachments:
+            card.add_attachments(attachments)
         if card.objectName() == "userMessage":
             card.fit_width(self._bubble_limit())
         row = QWidget()
@@ -1277,7 +1366,7 @@ class ConversationView(QScrollArea):
         for event in events:
             kind = event.get("type")
             if kind == "user_message":
-                self.add_message("You", event.get("text", ""))
+                self.add_message("You", event.get("text", ""), event.get("attachments"))
                 continue
             if kind == "studio_result":
                 fallback = event.get("text", "")

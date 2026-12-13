@@ -5,7 +5,9 @@ from __future__ import annotations
 from copy import deepcopy
 from html import escape
 import json
+import os
 from pathlib import Path
+import sys
 import time
 from uuid import uuid4, UUID
 
@@ -41,6 +43,8 @@ from PySide6.QtWidgets import (
 from src import __version__
 from src.skills.registry import SkillRegistry
 from src.studio.provider_catalog import provider_names
+from src.studio.media import build_prompt, image_paths, stage_attachments
+from src.studio.mediawidgets import AttachmentBar, ContextMeter
 from src.studio.state import StudioStore, write_json
 from src.studio.graph import GraphCanvas
 from src.studio.settings import SettingsPanel
@@ -323,6 +327,7 @@ class StudioWindow(QMainWindow):
         self.flush_timer.start()
         self._update_badge()
         self._apply_appearance()
+        self._install_profiler()
         self.refresh_history()
         if self.history.count():
             self.open_history(self.history.item(0))
@@ -365,6 +370,7 @@ class StudioWindow(QMainWindow):
             self.config.get("studio", {}).get("theme", "dark")
         )
         self.transcript.suggestedPrompt.connect(self.use_suggestion)
+        self.transcript.base_dir_provider = lambda: self.workspace
         content.addWidget(self.transcript, 1)
         self.agents_shortcut = QPushButton("◇  Agents")
         self.agents_shortcut.setObjectName("sidebarFooter")
@@ -375,8 +381,10 @@ class StudioWindow(QMainWindow):
         self.stream_tabs = QTabWidget()
         self.stream = QPlainTextEdit()
         self.stream.setReadOnly(True)
+        self.stream.document().setMaximumBlockCount(4000)
         self.thought = QPlainTextEdit()
         self.thought.setReadOnly(True)
+        self.thought.document().setMaximumBlockCount(4000)
         self.activity = QPlainTextEdit()
         self.activity.setReadOnly(True)
         self.activity.document().setMaximumBlockCount(1200)
@@ -395,10 +403,22 @@ class StudioWindow(QMainWindow):
         composer_layout = QVBoxLayout(panel)
         composer_layout.setContentsMargins(16, 10, 12, 10)
         composer_layout.setSpacing(0)
+        self.attachments = AttachmentBar()
+        composer_layout.addWidget(self.attachments)
         self.input = Composer()
         self.input.submitted.connect(self.send)
+        self.input.files_dropped.connect(self.attachments.add_paths)
+        self.input.image_pasted.connect(self.attachments.add_image)
         composer_layout.addWidget(self.input)
         row = QHBoxLayout()
+        self.attach_button = QToolButton()
+        self.attach_button.setObjectName("composerAccessory")
+        self.attach_button.setText("📎")
+        self.attach_button.setToolTip(
+            "Attach images or files (you can also paste or drop them)"
+        )
+        self.attach_button.clicked.connect(self._choose_attachments)
+        row.addWidget(self.attach_button)
         self.tools_shortcut = QToolButton()
         self.tools_shortcut.setObjectName("composerAccessory")
         self.tools_shortcut.setText("+")
@@ -436,6 +456,8 @@ class StudioWindow(QMainWindow):
         self.busy_mode.setToolTip("What a new message does while Daena is working")
         row.addWidget(self.busy_mode)
         self.busy_mode.hide()
+        self.context_meter = ContextMeter()
+        row.addWidget(self.context_meter)
         self.stop_button = QPushButton("■")
         self.stop_button.setParent(panel)
         self.stop_button.setObjectName("danger")
@@ -694,8 +716,35 @@ class StudioWindow(QMainWindow):
         if url.scheme() in {"https", "http"}:
             QDesktopServices.openUrl(url)
 
-    def add_message(self, speaker, text):
-        return self.transcript.add_message(speaker, text)
+    def add_message(self, speaker, text, attachments=None):
+        return self.transcript.add_message(speaker, text, attachments)
+
+    def _install_profiler(self):
+        """DAENA_STUDIO_PROFILE=1 prints UI handlers that block longer than 30 ms."""
+        if not os.environ.get("DAENA_STUDIO_PROFILE"):
+            return
+        for name in ("on_event", "open_history", "_restore_history"):
+
+            def wrapper(*args, _call=getattr(self, name), _name=name, **kwargs):
+                start = time.perf_counter()
+                try:
+                    return _call(*args, **kwargs)
+                finally:
+                    elapsed = (time.perf_counter() - start) * 1000
+                    if elapsed > 30:
+                        print(
+                            f"[studio-profile] {_name} blocked the UI for {elapsed:.0f} ms",
+                            file=sys.stderr,
+                        )
+
+            setattr(self, name, wrapper)
+
+    def _choose_attachments(self):
+        paths, _ = QFileDialog.getOpenFileNames(
+            self, "Attach images or files", str(self.workspace)
+        )
+        if paths:
+            self.attachments.add_paths(paths)
 
     def open_voice(self):
         if self.voice_controller is None:
@@ -719,7 +768,11 @@ class StudioWindow(QMainWindow):
 
     def send(self):
         text = self.input.toPlainText().strip()
-        if not text:
+        files = self.attachments.paths
+        if not text and not files:
+            return
+        if files and self.busy:
+            self.error("Attachments can be sent when Daena is idle; wait or stop first")
             return
         self.input.clear()
         if self.busy:
@@ -745,11 +798,18 @@ class StudioWindow(QMainWindow):
             if self.voice_controller is not None:
                 self.voice_controller.acknowledge_submission()
             return
-        self.start_worker(text)
+        staged = (
+            stage_attachments(self.workspace, self.attachments.take()) if files else []
+        )
+        self.start_worker(
+            text or "Please look at the attached file(s).", attachments=staged
+        )
 
-    def start_worker(self, prompt, blueprint=None):
+    def start_worker(self, prompt, blueprint=None, attachments=None):
         if self.busy:
             return
+        attachments = attachments or []
+        model_prompt = build_prompt(prompt, attachments, self.workspace)
         input_context = None
         if self.voice_controller is not None and blueprint is None:
             input_context = self.voice_controller.context_for_prompt(prompt)
@@ -782,11 +842,14 @@ class StudioWindow(QMainWindow):
         self.pending_thought = ""
         if not self._automation_run:
             self.last_prompt = prompt
-        self.record({"type": "user_message", "text": prompt})
+        self.record(
+            {"type": "user_message", "text": prompt}
+            | ({"attachments": attachments} if attachments else {})
+        )
         if blueprint is not None:
             self.record({"type": "blueprint", "graph": blueprint.dump()})
         else:
-            self.add_message("You", prompt)
+            self.add_message("You", prompt, attachments)
             self.transcript.begin_turn()
             self.transcript.set_status("● Thinking")
         self.execution.setEnabled(False)
@@ -815,10 +878,11 @@ class StudioWindow(QMainWindow):
             }
         self.worker = RuntimeWorker(
             config,
-            prompt,
+            model_prompt,
             agent=self.agent if blueprint is None else None,
             session_id=self.session_id,
             blueprint=blueprint,
+            image_paths=image_paths(attachments),
             parent=self,
             **voice_options,
         )
@@ -904,6 +968,7 @@ class StudioWindow(QMainWindow):
             self.context_bar.setValue(min(100, int(100 * used / max(1, budget))))
             self.context_label.setText(f"Context {used:,} / {budget:,}")
             self.context_details.setPlainText(json.dumps(event, indent=2))
+            self.context_meter.update_event(event)
         elif kind == "subagent_event":
             if not self._automation_run and self.transcript.live:
                 child_event = event["child_event"]
@@ -1322,6 +1387,8 @@ class StudioWindow(QMainWindow):
         self.context_details.clear()
         self.context_bar.setValue(0)
         self.context_label.setText("Context —")
+        self.context_meter.reset()
+        self.attachments.clear()
         self.nav.setCurrentRow(0)
         self.state_label.setText(
             "New conversation · workspace files and stored plan remain available as background"
@@ -1472,7 +1539,10 @@ class StudioWindow(QMainWindow):
         # One click can raise both itemClicked and itemActivated.
         path = str(item.data(Qt.UserRole))
         now = time.monotonic()
-        if path == self._last_history_open[0] and now - self._last_history_open[1] < 0.6:
+        if (
+            path == self._last_history_open[0]
+            and now - self._last_history_open[1] < 0.6
+        ):
             return
         self._last_history_open = (path, now)
         self.open_history(item)

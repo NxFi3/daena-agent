@@ -25,6 +25,7 @@ class RuntimeWorker(QThread):
         blueprint=None,
         input_context=None,
         runtime_instructions=None,
+        image_paths=None,
         parent=None,
     ):
         super().__init__(parent)
@@ -32,6 +33,7 @@ class RuntimeWorker(QThread):
         self.agent, self.session_id, self.blueprint = agent, session_id, blueprint
         self.input_context = deepcopy(input_context)
         self.runtime_instructions = dict(runtime_instructions or {})
+        self.image_paths = list(image_paths or [])
         self.stop = Event()
 
     def run(self):
@@ -66,7 +68,12 @@ class RuntimeWorker(QThread):
                 content += observation_context(self.input_context)
             result = self.agent.act(
                 ContextEvent(
-                    role=ContextRole.USER, type=ContextType.MESSAGE, content=content
+                    role=ContextRole.USER,
+                    type=ContextType.MESSAGE,
+                    content=content,
+                    metadata=(
+                        {"image_paths": self.image_paths} if self.image_paths else {}
+                    ),
                 ),
                 stop_event=self.stop,
                 on_event=self.event.emit,
