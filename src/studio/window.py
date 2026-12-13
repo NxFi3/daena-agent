@@ -40,6 +40,7 @@ from PySide6.QtWidgets import (
 
 from src import __version__
 from src.skills.registry import SkillRegistry
+from src.studio.provider_catalog import provider_names
 from src.studio.state import StudioStore, write_json
 from src.studio.graph import GraphCanvas
 from src.studio.settings import SettingsPanel
