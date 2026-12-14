@@ -5,6 +5,8 @@ from __future__ import annotations
 from copy import deepcopy
 import json
 import os
+import sqlite3
+import hashlib
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from uuid import uuid4
@@ -39,8 +41,12 @@ def validate_config(value):
         if section in value and not isinstance(value[section], dict):
             raise ValueError(f"{section} must be an object")
     llm = value.get("llm", {})
-    if llm.get("provider", "ollama") not in {"ollama", "openrouter", "gemini"}:
-        raise ValueError("Choose ollama, openrouter, or gemini")
+    from src.studio.provider_catalog import provider_names
+
+    available = provider_names()
+    selected = llm.get("provider", "ollama")
+    if selected not in available:
+        raise ValueError(f"Provider {selected!r} is unavailable. Discovered: {available}")
     if not isinstance(llm.get("provider_config", {}), dict):
         raise ValueError("provider_config must be an object")
     provider = llm.get("provider_config", {})
@@ -112,7 +118,9 @@ class StudioStore:
         )
         self.chat_root = data_home.expanduser() / "daena" / "studio"
         self.chat_root.mkdir(parents=True, exist_ok=True)
+        self.memory_database = self.chat_root / "history.sqlite3"
         self._register_workspace()
+        self._migrate_workspace_memory_databases()
 
     def _register_workspace(self):
         registry = self.chat_root / "workspaces.json"
@@ -150,9 +158,115 @@ class StudioStore:
         result["workspace"] = {"directory": str(self.root.parents[1])}
         result["memory"] = {
             **result.get("memory", {}),
-            "database": str(self.root / "history.sqlite3"),
+            "database": str(self.memory_database),
         }
         return result
+
+    def _known_workspaces(self):
+        registry = self.chat_root / "workspaces.json"
+        try:
+            locations = json.loads(registry.read_text(encoding="utf-8")) if registry.exists() else []
+        except (OSError, ValueError):
+            locations = []
+        if not isinstance(locations, list):
+            locations = []
+        current = str(self.root.parents[1])
+        if current not in locations:
+            locations.append(current)
+        return [Path(item).expanduser().resolve() for item in locations if isinstance(item, str)]
+
+    def _migrate_workspace_memory_databases(self):
+        """Merge legacy workspace-local STM stores into the global Studio store.
+
+        Sources are never modified or deleted. A SQLite-consistent backup is
+        retained before importing. Sources are incrementally synchronized so
+        an older Studio process can finish writing before the next restart.
+        """
+        self.memory_database.parent.mkdir(parents=True, exist_ok=True)
+        # Ensure the complete STM schema (including FTS5) exists before import.
+        from src.memories.stm.stmdatabase import STMDatabase
+        with STMDatabase(self.memory_database):
+            pass
+        target = sqlite3.connect(str(self.memory_database))
+        target.execute("PRAGMA journal_mode=WAL")
+        target.executescript("""
+            CREATE TABLE IF NOT EXISTS studio_memory_migrations (
+                source_path TEXT PRIMARY KEY, migrated_at TEXT NOT NULL, event_count INTEGER NOT NULL
+            );
+        """)
+        target.commit()
+        changed = False
+        try:
+            for workspace in self._known_workspaces():
+                source = workspace / ".daena" / "studio" / "history.sqlite3"
+                if not source.is_file() or source.resolve() == self.memory_database.resolve():
+                    continue
+                source_key = str(source.resolve())
+                backup_dir = self.chat_root / "legacy-backups"
+                backup_dir.mkdir(parents=True, exist_ok=True)
+                digest = hashlib.sha256(source_key.encode("utf-8")).hexdigest()[:16]
+                backup_path = backup_dir / f"{workspace.name}-{digest}.sqlite3"
+                if not backup_path.exists():
+                    source_db = sqlite3.connect(f"file:{source.resolve()}?mode=ro", uri=True)
+                    backup_db = sqlite3.connect(str(backup_path))
+                    try:
+                        source_db.backup(backup_db)
+                    finally:
+                        backup_db.close()
+                        source_db.close()
+                alias = "legacy_stm"
+                target.execute(f"ATTACH DATABASE ? AS {alias}", (str(source),))
+                try:
+                    tables = {row[0] for row in target.execute(
+                        f"SELECT name FROM {alias}.sqlite_master WHERE type='table'"
+                    )}
+                    target.execute("BEGIN")
+                    event_count = 0
+                    if "context_events" in tables:
+                        event_count = target.execute(f"SELECT COUNT(*) FROM {alias}.context_events").fetchone()[0]
+                        target.execute(f"INSERT OR IGNORE INTO main.context_events SELECT * FROM {alias}.context_events")
+                    if "context_session_revisions" in tables:
+                        target.execute(f"""
+                            INSERT INTO main.context_session_revisions
+                            SELECT * FROM {alias}.context_session_revisions WHERE 1
+                            ON CONFLICT(session_id) DO UPDATE SET revision=MAX(revision, excluded.revision)
+                        """)
+                    if "context_file_reads" in tables:
+                        target.execute(f"""
+                            INSERT INTO main.context_file_reads
+                            SELECT * FROM {alias}.context_file_reads WHERE 1
+                            ON CONFLICT(session_id,path,file_sha256) DO UPDATE SET spans=excluded.spans
+                        """)
+                    if "context_checkpoints" in tables:
+                        target.execute(f"""
+                            INSERT INTO main.context_checkpoints
+                            SELECT * FROM {alias}.context_checkpoints WHERE 1
+                            ON CONFLICT(session_id) DO UPDATE SET summary=excluded.summary, covered_groups=excluded.covered_groups
+                        """)
+                    from datetime import datetime, timezone
+                    target.execute(
+                        "INSERT INTO studio_memory_migrations(source_path,migrated_at,event_count) VALUES(?,?,?) "
+                        "ON CONFLICT(source_path) DO UPDATE SET migrated_at=excluded.migrated_at,event_count=excluded.event_count",
+                        (source_key, datetime.now(timezone.utc).isoformat(), int(event_count)),
+                    )
+                    target.commit()
+                    changed = True
+                except Exception:
+                    target.rollback()
+                    raise
+                finally:
+                    target.execute(f"DETACH DATABASE {alias}")
+            if changed:
+                # Rebuild FTS from the canonical event table. This avoids duplicate
+                # index rows when an older still-running Studio process adds events.
+                target.execute("DELETE FROM context_events_fts")
+                target.execute("""
+                    INSERT INTO context_events_fts(event_id,session_id,content)
+                    SELECT id,session_id,content FROM context_events
+                """)
+                target.commit()
+        finally:
+            target.close()
 
     def save_run(self, session, title, events, metrics):
         ident = uuid4().hex
@@ -190,23 +304,16 @@ class StudioStore:
         """Delete every archived turn for one conversation session."""
         target = str(session_id)
         deleted = 0
-        databases = set()
         matching = [
             (path, run)
             for path, run in self.runs(limit=None)
             if str(run.get("session_id")) == target
         ]
-        for _, run in matching:
-            if run.get("workspace"):
-                databases.add(
-                    Path(run["workspace"]) / ".daena" / "studio" / "history.sqlite3"
-                )
         from src.memories.stm.stmdatabase import STMDatabase
 
-        for database in databases:
-            if database.is_file():
-                with STMDatabase(database) as memory:
-                    memory.clear_session(target)
+        if self.memory_database.is_file():
+            with STMDatabase(self.memory_database) as memory:
+                memory.clear_session(target)
         for path, run in matching:
             if str(run.get("session_id")) != target:
                 continue

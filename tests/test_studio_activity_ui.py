@@ -84,15 +84,21 @@ def test_reasoning_and_tools_are_inline_disclosures(app):
 
     card.append_reasoning("Thinking about the task")
     assert not card.reasoning_button.isHidden()
+    # Reasoning is visible while it streams and folds away once the answer starts.
+    assert not card.reasoning_body.isHidden()
+    assert "Thinking about the task" in card.reasoning_body.toPlainText()
+    card.append_stream("Answer")
     assert card.reasoning_body.isHidden()
     card._toggle_reasoning()
     assert not card.reasoning_body.isHidden()
 
     card.add_tool_call("read_file", {"file_path": "README.md"})
     assert not card.tools.isHidden()
-    assert card.tools.details.isHidden()
-    card.tools._toggle()
+    row = card.tools.details.rows[0]
     assert not card.tools.details.isHidden()
+    assert row.body.isHidden()
+    row.toggle()
+    assert not row.body.isHidden()
     card.add_tool_result("read_file", True, "Read README.md")
     assert "README.md" in card.tools.details.toPlainText()
 
@@ -116,3 +122,73 @@ def test_intermediate_agent_text_remains_in_conversation_order(
         assert "Final answer begins." in window.transcript.live.text
     finally:
         window.close()
+
+
+def test_copy_includes_narration_tools_and_answer_in_order(app):
+    card = MessageCard("Daena", "")
+    card.append_reasoning("Plan the change")
+    card.append_stream("Looking at the file.")
+    card.add_tool_call("read_file", {"file_path": "src/a.py"}, "1")
+    card.add_tool_result(
+        "read_file", True, "Read a.py", "1", {"content": "x = 1", "path": "src/a.py"}
+    )
+    card.set_text("All done.")
+    text = card.copy_text()
+    assert text.index("Plan the change") < text.index("Looking at the file.")
+    assert text.index("Looking at the file.") < text.index("Read a.py")
+    assert text.index("Read a.py") < text.index("x = 1") < text.index("All done.")
+
+
+def test_stray_newline_does_not_split_thinking(app):
+    from src.studio.widgets import ThinkingBlock
+
+    card = MessageCard("Daena")
+    card.append_reasoning("Let me")
+    card.append_stream("\n")
+    card.append_reasoning(" do that.")
+    blocks = [
+        card.work_layout.itemAt(i).widget()
+        for i in range(card.work_layout.count())
+        if isinstance(card.work_layout.itemAt(i).widget(), ThinkingBlock)
+    ]
+    assert len(blocks) == 1
+    assert blocks[0].text == "Let me do that."
+
+
+def test_card_shows_generated_files_and_images(app, tmp_path):
+    (tmp_path / "chart.png").write_bytes(
+        __import__("base64").b64decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4//8/AwAI/AL+"
+            "p1a9+gAAAABJRU5ErkJggg=="
+        )
+    )
+    card = MessageCard("Daena")
+    card.base_dir = tmp_path
+    card.add_tool_call("write_file", {"file_path": "report.md"}, "c1")
+    (tmp_path / "report.md").write_text("# hi")
+    card.add_tool_result("write_file", True, "", "c1", "wrote report.md")
+    card.add_tool_call("command_exec", {"command": "plot"}, "c2")
+    card.add_tool_result("command_exec", True, "", "c2", "saved chart.png")
+    assert len(card.media._keys) == 2
+
+
+def test_attachment_bar_collects_and_removes(app, tmp_path):
+    from src.studio.mediawidgets import AttachmentBar
+
+    note = tmp_path / "a.txt"
+    note.write_text("x")
+    bar = AttachmentBar()
+    bar.add_paths([note, tmp_path / "missing.txt"])
+    assert bar.paths == [note]
+    assert bar.take() == [note]
+    assert bar.paths == []
+
+
+def test_context_meter_levels(app):
+    from src.studio.mediawidgets import ContextMeter
+
+    meter = ContextMeter()
+    meter.update_event({"estimated_tokens": 900, "budget": 1000})
+    assert meter.property("level") == "high" and "90%" in meter.text()
+    meter.reset()
+    assert meter.text() == "Context —"

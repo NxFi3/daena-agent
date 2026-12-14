@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
 )
 from src.security.Policy import SecurityPolicy
 from src.studio.state import validate_config
+from src.studio.provider_catalog import discover_providers
 from src.studio.controls import ToolScopeEditor
 from src.studio.profiles import (
     REASONING,
@@ -44,8 +45,10 @@ class SettingsPanel(QWidget):
         self._syncing = False
         self._runtime_busy = False
         self._voice_widget = None
+        self.provider_catalog = discover_providers()
         root = QVBoxLayout(self)
-        root.setSpacing(16)
+        root.setContentsMargins(28, 22, 28, 18)
+        root.setSpacing(14)
         title = QLabel("Workspace settings")
         title.setObjectName("pageTitle")
         root.addWidget(title)
@@ -55,6 +58,7 @@ class SettingsPanel(QWidget):
         hint.setObjectName("muted")
         root.addWidget(hint)
         content = QHBoxLayout()
+        content.setSpacing(24)
         root.addLayout(content, 1)
         self.sections = QListWidget()
         self.sections.addItems(
@@ -68,7 +72,8 @@ class SettingsPanel(QWidget):
                 "Voice",
             ]
         )
-        self.sections.setFixedWidth(210)
+        self.sections.setObjectName("settingsNav")
+        self.sections.setFixedWidth(220)
         content.addWidget(self.sections)
         self.pages = QStackedWidget()
         content.addWidget(self.pages, 1)
@@ -80,7 +85,7 @@ class SettingsPanel(QWidget):
             "Choose the provider and model; adjust reasoning without editing JSON.",
         )
         self.provider = QComboBox()
-        self.provider.addItems(["ollama", "openrouter", "gemini"])
+        self.provider.addItems(sorted(self.provider_catalog))
         self.model = QLineEdit()
         self.model.setPlaceholderText("Installed model name or provider model ID")
         self.reasoning = QComboBox()
@@ -110,7 +115,7 @@ class SettingsPanel(QWidget):
         ]:
             form.addRow(label, widget)
         note = QLabel(
-            "Ollama uses think; OpenRouter uses reasoning effort; Gemini uses thinking budgets. Model support varies; custom native options can be edited below."
+            "Reasoning controls are translated by each provider adapter. Model support varies; custom native options can be edited below."
         )
         note.setWordWrap(True)
         note.setObjectName("muted")
@@ -124,8 +129,18 @@ class SettingsPanel(QWidget):
         self.generation.hide()
         form.addRow(self.options_toggle)
         form.addRow(self.generation)
+        credential_names = sorted(
+            {
+                getattr(provider, "studio_api_key_env", "")
+                for provider in self.provider_catalog.values()
+            }
+            - {""}
+        )
+        credential_hint = " · ".join(credential_names) or (
+            "No API keys required by discovered providers"
+        )
         credentials = QLabel(
-            "Cloud credentials stay in environment variables:\nOPENROUTER_API_KEY · GEMINI_API_KEY / GOOGLE_API_KEY\nApplying settings does not contact a paid model."
+            f"Provider credentials stay in environment variables:\n{credential_hint}\nApplying settings does not contact a paid model."
         )
         credentials.setWordWrap(True)
         credentials.setObjectName("muted")
@@ -301,6 +316,7 @@ class SettingsPanel(QWidget):
         self.voice_layout.addWidget(self.voice_placeholder, 1)
         self.pages.addWidget(self.voice_page)
         bottom = QHBoxLayout()
+        bottom.setContentsMargins(0, 6, 0, 0)
         self.notice = QLabel("Changes apply on the next turn.")
         self.notice.setObjectName("muted")
         bottom.addWidget(self.notice)
@@ -338,11 +354,17 @@ class SettingsPanel(QWidget):
         text.setWordWrap(True)
         text.setObjectName("muted")
         layout.addWidget(text)
+        card = QFrame()
+        card.setObjectName("card")
+        card.setMaximumWidth(780)
+        card_layout = QVBoxLayout(card)
+        card_layout.setContentsMargins(22, 20, 22, 22)
         form = QFormLayout()
-        form.setVerticalSpacing(18)
-        form.setHorizontalSpacing(30)
+        form.setVerticalSpacing(16)
+        form.setHorizontalSpacing(28)
         form.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
-        layout.addLayout(form)
+        card_layout.addLayout(form)
+        layout.addWidget(card)
         layout.addStretch()
         scroll.setWidget(body)
         self.pages.addWidget(scroll)
@@ -424,7 +446,10 @@ class SettingsPanel(QWidget):
         pc = llm.get("provider_config", {})
         c = config.get("context", {})
         s = config.get("subagents", {})
-        self.provider.setCurrentText(llm.get("provider", "ollama"))
+        selected_provider = llm.get("provider", "ollama")
+        if self.provider.findText(selected_provider) < 0:
+            self.provider.addItem(selected_provider)
+        self.provider.setCurrentText(selected_provider)
         self.model.setText(pc.get("model_name", ""))
         self.base.setText(pc.get("base_url", ""))
         self.generation.setPlainText(
@@ -490,7 +515,10 @@ class SettingsPanel(QWidget):
             )
             or 0
         )
-        self.native_context.setEnabled(self.provider.currentText() == "ollama")
+        provider = self.provider_catalog.get(self.provider.currentText())
+        self.native_context.setEnabled(
+            bool(getattr(provider, "studio_native_context", False))
+        )
         self._syncing = False
 
     def update_generation(self, *args):
@@ -504,7 +532,8 @@ class SettingsPanel(QWidget):
             return
         options = set_reasoning(options, self.reasoning.currentData())
         options["temperature"] = self.temperature.value()
-        if self.provider.currentText() == "ollama":
+        provider = self.provider_catalog.get(self.provider.currentText())
+        if bool(getattr(provider, "studio_native_context", False)):
             options["num_ctx"] = self.native_context.value()
         for key in (
             "num_predict",
@@ -514,11 +543,7 @@ class SettingsPanel(QWidget):
         ):
             options.pop(key, None)
         if self.output_tokens.value():
-            key = {
-                "ollama": "num_predict",
-                "openrouter": "max_tokens",
-                "gemini": "max_output_tokens",
-            }[self.provider.currentText()]
+            key = getattr(provider, "studio_output_token_key", "max_tokens")
             options[key] = self.output_tokens.value()
         self._syncing = True
         self.generation.setPlainText(json.dumps(options, indent=2))

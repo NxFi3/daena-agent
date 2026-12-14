@@ -31,6 +31,12 @@ _PALETTES = {
         "link": "#7fb2e8",
         "quote": "#4a4843",
         "danger": "#e0675a",
+        "success": "#7fbf7f",
+        "diff_add": "#8fd18f",
+        "diff_del": "#f08a80",
+        "syn_keyword": "#d9a0e0",
+        "syn_string": "#a8d49a",
+        "syn_number": "#e0b070",
     },
     "light": {
         "bg": "#faf9f5",
@@ -53,13 +59,19 @@ _PALETTES = {
         "link": "#2a6cb8",
         "quote": "#cfcbc0",
         "danger": "#c4453a",
+        "success": "#3d8b40",
+        "diff_add": "#2e7d32",
+        "diff_del": "#b3372c",
+        "syn_keyword": "#8e3fa8",
+        "syn_string": "#3d7a34",
+        "syn_number": "#9a5b13",
     },
 }
 
 
 _STYLES = Template("""
 QMainWindow,QDialog {background:$bg;}
-QWidget {background:$bg;color:$text;font-family:'Inter','Segoe UI','Helvetica Neue',sans-serif;font-size:13px;}
+QWidget {background:$bg;color:$text;font-family:'Inter','Vazirmatn','Noto Sans Arabic','Noto Sans','DejaVu Sans','Segoe UI','Helvetica Neue',sans-serif;font-size:14px;}
 QLabel {background:transparent;}
 QLabel#brand,QLabel#sidebarBrand {font-size:19px;font-weight:700;color:$text;}
 QLabel#sidebarBrand {padding:8px 10px 14px;}
@@ -69,6 +81,15 @@ QLabel#muted,QLabel#quiet,QLabel#controlLabel {color:$muted;}
 QLabel#sidebarHeading {color:$dim;font-size:11px;font-weight:600;margin:18px 10px 4px;}
 QLabel#modelHint {color:$dim;font-size:12px;padding:4px 9px;}
 QLabel#composerHint {color:$muted;font-size:12px;}
+QLabel#contextMeter {color:$muted;font-size:12px;padding:0 6px;}
+QLabel#contextMeter[level="warn"] {color:#d29a3a;}
+QLabel#contextMeter[level="high"] {color:$danger;font-weight:600;}
+QFrame#attachChip {background:$surface;border:1px solid $border;border-radius:10px;}
+QToolButton#chipRemove {border:none;color:$muted;padding:0 4px;}
+QToolButton#chipRemove:hover {color:$danger;}
+QToolButton#fileChip {background:$surface;border:1px solid $border;border-radius:10px;padding:6px 10px;}
+QToolButton#fileChip:hover {border-color:$accent;}
+QLabel#mediaThumb {border:1px solid $border;border-radius:8px;}
 QLabel#composerNote {color:$dim;font-size:11px;padding-top:6px;}
 QLabel#runtimeStatus {color:$muted;font-size:11px;}
 QFrame#header {background:$bg;border:0;border-bottom:1px solid $border;}
@@ -135,20 +156,44 @@ QProgressBar {border:0;border-radius:3px;background:$surface;height:6px;text-ali
 QProgressBar::chunk {background:$accent;border-radius:3px;}
 QWidget#chatColumn {background:$bg;}
 QFrame#composerPanel {background:$surface;border:1px solid $border;border-radius:26px;}
-QPlainTextEdit#composer {background:transparent;border:0;padding:5px 8px;font-size:15px;selection-background-color:$selected;}
+QPlainTextEdit#composer {background:transparent;color:$text;border:0;padding:5px 8px;font-family:'Vazirmatn','Noto Sans Arabic','Noto Sans','Inter','DejaVu Sans',sans-serif;font-size:16px;selection-background-color:$selected;}
+QWidget#messageBody {background:transparent;border:0;}
 QScrollArea#conversation,QWidget#conversationCanvas,QWidget#messageRow,QWidget#welcomeHost {background:$bg;border:0;}
 QFrame#assistantMessage {background:transparent;border:0;border-radius:0;}
 QFrame#userMessage {background:$user;border:0;border-radius:20px;}
-QFrame#assistantMessage QTextBrowser,QFrame#userMessage QTextBrowser {background:transparent;border:0;padding:0;font-size:15px;selection-background-color:$selected;}
+QFrame#assistantMessage QTextBrowser,QFrame#userMessage QTextBrowser {background:transparent;border:0;padding:0;font-family:'Vazirmatn','Noto Sans Arabic','Noto Sans','Inter','DejaVu Sans',sans-serif;font-size:16px;selection-background-color:$selected;}
 QLabel#messageStatus {color:$muted;font-size:12px;padding:2px 0 4px;}
 QToolButton#messageCopy {background:transparent;border:0;color:$dim;padding:4px 7px;font-size:11px;}
 QToolButton#messageCopy:hover {color:$text;background:$hover;}
-QFrame#workTimeline {background:transparent;border:0;border-left:1px solid $border;}
-QLabel#thinkingDots {color:$muted;font-size:12px;padding:3px 0;}
-QFrame#toolActivity {background:transparent;border:0;margin:0;padding:2px 0 6px;}
-QLabel#toolPreview {color:$muted;font-size:11px;padding:3px 0 4px;}
-QLabel#activityLink {color:$muted;font-size:12px;}
-QPlainTextEdit#toolReceipts {background:$code;color:$text;border:1px solid $border;border-radius:8px;font-family:monospace;font-size:11px;}
+QFrame#workTimeline,QFrame#thinkingBlock {background:transparent;border:0;}
+QLabel#thinkingDots {color:$accent;font-size:13px;padding:3px 0;}
+QFrame#toolActivity,QFrame#toolSummary {background:transparent;border:0;margin:0;padding:0;}
+QLabel#activityLink {color:$muted;font-size:13px;}
+QFrame#toolRow {background:$field;border:1px solid $border;border-radius:12px;}
+QFrame#toolHeader {background:transparent;border:0;border-radius:11px;}
+QFrame#toolHeader:hover,QFrame#toolHeader:focus {background:$hover;}
+QWidget#toolBody {background:transparent;}
+QLabel#toolIcon {color:$muted;font-size:13px;font-weight:700;}
+QLabel#toolIcon[state="complete"] {color:$success;}
+QLabel#toolIcon[state="failed"],QLabel#toolIcon[state="unfinished"] {color:$danger;}
+QLabel#toolTitle {color:$text;font-size:13px;font-weight:600;}
+QLabel#toolTarget {color:$muted;font-family:'JetBrains Mono','Cascadia Code',monospace;font-size:12px;}
+QLabel#toolMeta {color:$dim;font-size:12px;}
+QFrame#assistantMessage QTextBrowser#thinkingText {background:transparent;border:0;border-left:2px solid $border;border-radius:0;color:$muted;font-size:13px;padding:2px 10px;}
+QFrame#codeBlock {background:$code;border:1px solid $border;border-radius:10px;}
+QLabel#codeLanguage {color:$dim;font-size:11px;}
+QToolButton#codeCopy {background:transparent;border:0;color:$dim;font-size:11px;padding:3px 8px;}
+QToolButton#codeCopy:hover {background:$hover;color:$text;}
+QPlainTextEdit#codeEditor {background:transparent;border:0;border-radius:0;color:$code_text;padding:2px 8px;font-family:'JetBrains Mono','Cascadia Code',monospace;font-size:12px;}
+QToolButton#jumpLatest {background:$surface;border:1px solid $border;border-radius:17px;font-size:16px;padding:0;}
+QFrame#card {background:$surface;border:1px solid $border;border-radius:16px;}
+QFrame#card QLabel {background:transparent;color:$muted;}
+QFrame#card QLabel#fieldLabel {color:$muted;font-size:12px;font-weight:600;padding-top:6px;}
+QFrame#card QLineEdit,QFrame#card QPlainTextEdit,QFrame#card QComboBox,QFrame#card QSpinBox,QFrame#card QDoubleSpinBox,QFrame#card QListWidget {background:$bg;}
+QListWidget#settingsNav {background:transparent;border:0;padding:0;outline:none;}
+QListWidget#settingsNav::item {color:$muted;font-size:13px;padding:10px 12px;margin:1px 0;border-radius:10px;}
+QListWidget#settingsNav::item:selected {background:$selected;color:$text;}
+QListWidget#settingsNav::item:hover:!selected {background:$hover;}
 QLabel#welcomeSymbol {font-size:38px;font-weight:600;color:$text;}
 QLabel#welcomeTitle {font-size:30px;font-weight:600;color:$text;padding:4px 0 10px;}
 QPushButton#suggestion {text-align:left;background:transparent;border:1px solid $border;border-radius:18px;padding:12px 16px;color:$muted;font-size:13px;font-weight:500;}
@@ -161,6 +206,11 @@ QMenu {background:$surface;color:$text;border:1px solid $border;border-radius:12
 QMenu::item {padding:9px 22px;border-radius:8px;}
 QMenu::item:selected {background:$hover;}
 QMenu::separator {height:1px;background:$border;margin:5px 8px;}
+QFrame#toolSuggestionPopup {background:$surface;border:1px solid $border;border-radius:12px;}
+QLabel#toolSuggestionTitle {color:$muted;font-size:11px;font-weight:700;padding:3px 8px;}
+QListWidget#toolSuggestionList {background:transparent;border:0;padding:2px;outline:none;}
+QListWidget#toolSuggestionList::item {padding:10px 9px;border-radius:8px;color:$text;}
+QListWidget#toolSuggestionList::item:selected {background:$selected;color:$text;}
 """)
 
 

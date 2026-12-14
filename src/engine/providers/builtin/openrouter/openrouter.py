@@ -25,6 +25,9 @@ from src.models.LLMResult import LLMResult
 class OpenRouterProvider(ProviderBase):
     name = "openrouter"
     defaultModel = "openrouter/free"
+    studio_output_token_key = "max_tokens"
+    studio_native_context = False
+    studio_api_key_env = "OPENROUTER_API_KEY"
     defaultConfig: ClassVar[dict] = {"temperature": 0.3}
 
     def generate(self, inputs):

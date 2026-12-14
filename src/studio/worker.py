@@ -25,6 +25,8 @@ class RuntimeWorker(QThread):
         blueprint=None,
         input_context=None,
         runtime_instructions=None,
+        image_paths=None,
+        selected_tools=None,
         parent=None,
     ):
         super().__init__(parent)
@@ -32,6 +34,8 @@ class RuntimeWorker(QThread):
         self.agent, self.session_id, self.blueprint = agent, session_id, blueprint
         self.input_context = deepcopy(input_context)
         self.runtime_instructions = dict(runtime_instructions or {})
+        self.image_paths = list(image_paths or [])
+        self.selected_tools = list(selected_tools or [])
         self.stop = Event()
 
     def run(self):
@@ -64,13 +68,23 @@ class RuntimeWorker(QThread):
                 from src.voice.observations import observation_context
 
                 content += observation_context(self.input_context)
-            result = self.agent.act(
-                ContextEvent(
-                    role=ContextRole.USER, type=ContextType.MESSAGE, content=content
+            event = ContextEvent(
+                role=ContextRole.USER,
+                type=ContextType.MESSAGE,
+                content=content,
+                metadata=(
+                    {"image_paths": self.image_paths} if self.image_paths else {}
                 ),
-                stop_event=self.stop,
-                on_event=self.event.emit,
             )
+            act_options = {
+                "stop_event": self.stop,
+                "on_event": self.event.emit,
+            }
+            # Keep compatibility with injected test agents/workers when no
+            # explicit tool has been selected in the composer.
+            if self.selected_tools:
+                act_options["selected_tools"] = self.selected_tools
+            result = self.agent.act(event, **act_options)
             self.result.emit(
                 {"text": result.response, "metrics": self.agent.last_run_metrics}
             )

@@ -76,6 +76,7 @@ class Agent:
         event: ContextEvent,
         on_event: Callable[[dict[str, Any]], None] | None = None,
         stop_event: Event | None = None,
+        selected_tools: list[str] | None = None,
     ):
         if self._closed:
             raise RuntimeError("Agent is closed")
@@ -83,9 +84,26 @@ class Agent:
             raise RuntimeError(
                 "This Agent is already running; use steer() or a separate Agent"
             )
+        previous_tools = None
+        instruction_key = "studio_explicit_tool_selection"
+        previous_instruction = None
         try:
             if self._closed:
                 raise RuntimeError("Agent is closed")
+            if selected_tools:
+                previous_tools = self.loop.tool.activate_tools(selected_tools)
+                with self._instruction_lock:
+                    previous_instruction = self._runtime_instructions.get(instruction_key)
+                names = ", ".join(str(name) for name in selected_tools)
+                self.set_runtime_instruction(
+                    instruction_key,
+                    "The user explicitly selected these tool(s) for this turn: "
+                    + names
+                    + ". Use the selected tool directly when relevant. Do not call "
+                    "tool_search to discover a tool the user already selected. "
+                    "Do not switch to a different tool unless the selected one cannot "
+                    "perform the requested task or policy prevents it.",
+                )
             # CLI model/provider overrides must also apply to newly delegated
             # agents, which create their own provider instances.
             child_config = deepcopy(self.config)
@@ -108,6 +126,9 @@ class Agent:
             try:
                 self.loop.tool.finish_run()
             finally:
+                if previous_tools is not None:
+                    self.loop.tool.restore_tool_selection(previous_tools)
+                    self.set_runtime_instruction(instruction_key, previous_instruction)
                 self._run_lock.release()
 
     def steer(self, text: str) -> None:

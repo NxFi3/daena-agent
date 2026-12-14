@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 from src.engine.providers.builtin.openrouter.openrouter import OpenRouterProvider
+from src.engine.providers.builtin.groq.GroqProvider import GroqProvider
 from src.engine.providers.builtin.gemini.geminiprovider import GeminiProvider, types
 from src.engine.LlmProviderManager import LlmProvider
 from src.models.LLMInput import LLMInput
@@ -52,6 +53,58 @@ def server():
 
 def choice(delta=None, finish=None):
     return {"choices": [{"index": 0, "delta": delta or {}, "finish_reason": finish}]}
+
+
+def test_groq_real_sse_tools_usage_and_wire_options(server, monkeypatch):
+    monkeypatch.setenv("GROQ_API_KEY", "test-only")
+    state, url = server
+    state["events"] = [
+        choice(
+            {
+                "tool_calls": [
+                    {
+                        "index": 0,
+                        "id": "groq-call",
+                        "type": "function",
+                        "function": {"name": "read_file", "arguments": '{"file_'},
+                    }
+                ]
+            }
+        ),
+        choice(
+            {
+                "tool_calls": [
+                    {"index": 0, "function": {"arguments": 'path":"notes.txt"}'}}
+                ]
+            }
+        ),
+        choice(finish="tool_calls"),
+        {"choices": [], "usage": {"total_tokens": 42, "prompt_tokens": 30}},
+        "[DONE]",
+    ]
+    result = GroqProvider().generate(
+        LLMInput(
+            "openai/gpt-oss-120b",
+            [{"role": "user", "content": "read notes"}],
+            options={
+                "base_url": url,
+                "num_ctx": 32768,
+                "num_thread": 16,
+                "request_timeout_seconds": None,
+            },
+        )
+    )
+    assert result.response == ""
+    assert (
+        result.tool_calls[0]["function"]["arguments"]
+        == '{"file_path":"notes.txt"}'
+    )
+    assert result.usage == 42 and result.raw["prompt_eval_count"] == 30
+    payload = state["requests"][0]
+    assert payload["model"] == "openai/gpt-oss-120b"
+    assert payload["stream"] is True
+    assert "num_ctx" not in payload and "num_thread" not in payload
+    assert payload["messages"] == [{"role": "user", "content": "read notes"}]
 
 
 def test_openrouter_real_sse_tools_usage_and_wire_options(server, monkeypatch):

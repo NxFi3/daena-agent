@@ -10,6 +10,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QHBoxLayout,
     QFormLayout,
+    QFrame,
     QLineEdit,
     QPlainTextEdit,
     QPushButton,
@@ -24,6 +25,12 @@ from src.studio.graph import GraphCanvas
 from PySide6.QtWidgets import QGraphicsItem
 from src.studio.state import write_json
 from src.security.Policy import DEFAULT_ALLOWED_TOOLS
+
+
+def _field(text):
+    label = QLabel(text)
+    label.setObjectName("fieldLabel")
+    return label
 
 
 class AutomationPanel(QWidget):
@@ -45,6 +52,8 @@ class AutomationPanel(QWidget):
         self.autosave_timer.setInterval(1200)
         self.autosave_timer.timeout.connect(self._autosave_edit)
         root = QVBoxLayout(self)
+        root.setContentsMargins(28, 22, 28, 18)
+        root.setSpacing(12)
         title = QLabel("Connect work into a flow")
         title.setObjectName("pageTitle")
         root.addWidget(title)
@@ -56,6 +65,7 @@ class AutomationPanel(QWidget):
         root.addWidget(description)
         row = QHBoxLayout()
         self.name = QLineEdit(self.graph.name)
+        self.name.setMinimumWidth(220)
         row.addWidget(self.name)
         for label, slot in [
             ("Add agent", self.add_node),
@@ -79,11 +89,15 @@ class AutomationPanel(QWidget):
         self.run_state.setObjectName("muted")
         root.addWidget(self.run_state)
         split = QSplitter()
+        split.setChildrenCollapsible(False)
         root.addWidget(split)
         self.canvas = GraphCanvas(editable=True)
         split.addWidget(self.canvas)
-        editor = QWidget()
+        editor = QFrame()
+        editor.setObjectName("card")
         f = QVBoxLayout(editor)
+        f.setContentsMargins(16, 16, 16, 16)
+        f.setSpacing(8)
         self.title = QLineEdit()
         self.prompt = QPlainTextEdit()
         self.prompt.setPlaceholderText("What should this agent accomplish and verify?")
@@ -94,11 +108,11 @@ class AutomationPanel(QWidget):
         form = QFormLayout()
         form.addRow("Name", self.title)
         f.addLayout(form)
-        f.addWidget(QLabel("Assignment"))
+        f.addWidget(_field("Assignment"))
         f.addWidget(self.prompt)
-        f.addWidget(QLabel("Run after"))
+        f.addWidget(_field("Run after"))
         f.addWidget(self.dependencies)
-        f.addWidget(QLabel("Tool scope (intersected with workspace profile)"))
+        f.addWidget(_field("Tool scope · intersected with workspace profile"))
         f.addWidget(self.tools)
         row = QHBoxLayout()
         apply = QPushButton("Update node")

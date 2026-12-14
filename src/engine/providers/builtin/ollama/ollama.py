@@ -23,6 +23,8 @@ class OllamaProvider(ProviderBase):
 
     name = "ollama"
     defaultModel = "qwen3.6:35b-a3b-q4_K_M"
+    studio_output_token_key = "num_predict"
+    studio_native_context = True
     defaultConfig: ClassVar[dict] = {"temperature": 0.3, "num_ctx": 32768, "num_predict": 8192}
     DEFAULT_THINK: ClassVar[Any] = None
 

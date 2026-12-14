@@ -440,6 +440,12 @@ class Loop:
         from src.tools.builtin.browser_use.integration import interaction_messages
 
         attachments = interaction_messages(self, names)
+        try:
+            from src.agent.attachments import attachment_messages
+
+            attachments = list(attachments) + attachment_messages(self, user_task)
+        except Exception:  # attachments must never break a run
+            pass
 
         def build_messages():
             return self.context.get_context(
@@ -474,9 +480,13 @@ class Loop:
                 chars_per_token=builder.tokenbudget.chars_per_token,
                 required_names=required,
             )
-            if len(reduced) >= len(self.tool_definitions) or not any(
-                item["function"]["name"] == "tool_search" for item in reduced
-            ):
+            missing_search = (
+                self.tool._pinned_tool_names is None
+                and not any(
+                    item["function"]["name"] == "tool_search" for item in reduced
+                )
+            )
+            if len(reduced) >= len(self.tool_definitions) or missing_search:
                 raise
             before = len(self.tool_definitions)
             self.tool_definitions = reduced

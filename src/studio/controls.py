@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
 )
 from src.security.Policy import SecurityPolicy
 from src.tools.ToolRegistry import ToolRegistry
+from src.studio.provider_catalog import provider_names
 from src.studio.profiles import (
     REASONING,
     reasoning_value,
@@ -134,7 +135,7 @@ class ExecutionBar(QWidget):
         row.setContentsMargins(0, 0, 0, 0)
         row.setSpacing(10)
         self.provider = QComboBox()
-        self.provider.addItems(["ollama", "openrouter", "gemini"])
+        self.provider.addItems(provider_names())
         self.provider.setMinimumWidth(120)
         self.model = QComboBox()
         self.model.setEditable(True)
@@ -178,7 +179,10 @@ class ExecutionBar(QWidget):
         pc = config.get("llm", {}).get("provider_config", {})
         for widget in (self.provider, self.model, self.reasoning):
             widget.blockSignals(True)
-        self.provider.setCurrentText(config.get("llm", {}).get("provider", "ollama"))
+        selected_provider = config.get("llm", {}).get("provider", "ollama")
+        if self.provider.findText(selected_provider) < 0:
+            self.provider.addItem(selected_provider)
+        self.provider.setCurrentText(selected_provider)
         self.model.clear()
         self.model.addItem(pc.get("model_name", ""))
         for model in (

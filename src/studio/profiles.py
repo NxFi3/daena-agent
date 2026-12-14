@@ -1,25 +1,8 @@
 """Shared model/reasoning profile transformations for both desktop editors."""
 
 from copy import deepcopy
+from src.studio.provider_catalog import provider_defaults
 
-DEFAULTS = {
-    "ollama": {
-        "model_name": "qwen3.6:35b-a3b-q4_K_M",
-        "generation_config": {
-            "temperature": 0.3,
-            "num_ctx": 32768,
-            "request_timeout_seconds": None,
-        },
-    },
-    "openrouter": {
-        "model_name": "openrouter/free",
-        "generation_config": {"temperature": 0.3, "request_timeout_seconds": None},
-    },
-    "gemini": {
-        "model_name": "gemini-2.5-flash",
-        "generation_config": {"temperature": 0.3, "request_timeout_seconds": 600},
-    },
-}
 REASONING = [
     ("Automatic", "auto"),
     ("Off", "off"),
@@ -62,10 +45,10 @@ def switch_profile(config, provider):
     current = result.get("llm", {}).get("provider", "ollama")
     profiles = result.setdefault("studio", {}).setdefault("provider_profiles", {})
     profiles[current] = deepcopy(
-        result.get("llm", {}).get("provider_config", DEFAULTS[current])
+        result.get("llm", {}).get("provider_config", provider_defaults(current))
     )
     result["llm"] = {
         "provider": provider,
-        "provider_config": deepcopy(profiles.get(provider, DEFAULTS[provider])),
+        "provider_config": deepcopy(profiles.get(provider, provider_defaults(provider))),
     }
     return result
